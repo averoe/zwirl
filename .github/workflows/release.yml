@@ -90,8 +90,12 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist
-          Copy-Item build\${{ matrix.preset }}\src\cli\Release\${{ matrix.binary_name }} dist\
-          Copy-Item build\${{ matrix.preset }}\src\hub\Release\${{ matrix.hub_binary_name }} dist\
+          $exe = Get-ChildItem -Path build -Recurse -Filter ${{ matrix.binary_name }} | Select-Object -First 1
+          if (-not $exe) { throw "${{ matrix.binary_name }} not found under build" }
+          Copy-Item $exe.FullName dist\
+          $hubExe = Get-ChildItem -Path build -Recurse -Filter ${{ matrix.hub_binary_name }} | Select-Object -First 1
+          if (-not $hubExe) { throw "${{ matrix.hub_binary_name }} not found under build" }
+          Copy-Item $hubExe.FullName dist\
           Copy-Item LICENSE dist\
           Copy-Item README.md dist\
           Copy-Item THIRD_PARTY_NOTICES dist\
