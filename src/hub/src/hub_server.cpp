@@ -408,7 +408,11 @@ struct HubServer::Impl {
                             std::stoull(hdrs_lower.substr(val_start, line_end - val_start)));
                         if (content_length > config.max_body_bytes) {
                             const std::string resp = json_err(413, "payload too large");
+#ifdef _WIN32
                             ::send(client, resp.data(), static_cast<int>(resp.size()), 0);
+#else
+                            (void)::send(client, resp.data(), resp.size(), 0);
+#endif
                             close_socket(client);
                             return;
                         }
