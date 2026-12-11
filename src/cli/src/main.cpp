@@ -3,6 +3,7 @@
 #include "zwirl/capture/hooks.hpp"
 #include "zwirl/core/snapshot.hpp"
 #include "zwirl/git/git_bridge.hpp"
+#include "zwirl/git/git_host.hpp"
 #include "zwirl/sync/http_hub.hpp"
 #include "zwirl/sync/hub.hpp"
 #include "zwirl/sync/sync_engine.hpp"
@@ -54,6 +55,7 @@ int main(int argc, char** argv) {
     auto* doctor_cmd = app.add_subcommand("doctor", "Verify object hashes and database integrity");
 
     auto* save_cmd = app.add_subcommand("save", "Save a named snapshot of the current change");
+    save_cmd->alias("commit");
     std::string save_msg;
     save_cmd->add_option("message", save_msg, "Change message")->required();
 
@@ -64,6 +66,9 @@ int main(int argc, char** argv) {
     auto* switch_cmd = app.add_subcommand("switch", "Switch to an existing workspace");
     std::string switch_name;
     switch_cmd->add_option("name", switch_name, "Workspace name")->required();
+
+    auto* workspaces_cmd = app.add_subcommand("workspaces", "List all workspaces");
+    workspaces_cmd->alias("branches");
 
     auto* log_cmd = app.add_subcommand("log", "Show snapshot history");
     std::size_t log_limit = 20;
@@ -95,13 +100,29 @@ int main(int argc, char** argv) {
     std::string review_snap_id;
     review_cmd->add_option("snapshot", review_snap_id, "Snapshot hash")->required();
 
-    auto* pull_cmd = app.add_subcommand("pull", "Pull and merge a fetched snapshot");
+    auto* pull_cmd = app.add_subcommand("pull", "Pull from Git remote or a fetched Hub snapshot");
     std::string pull_snap_id;
     std::string pull_base_id;
     std::vector<std::string> pull_paths;
-    pull_cmd->add_option("snapshot", pull_snap_id, "Remote snapshot hash")->required();
-    pull_cmd->add_option("--base", pull_base_id, "Common base snapshot hash")->required();
+    std::string pull_remote_arg;
+    std::string pull_branch_arg;
+    pull_cmd->add_option("snapshot", pull_snap_id, "Optional remote snapshot hash");
+    pull_cmd->add_option("--base", pull_base_id, "Common base snapshot hash");
     pull_cmd->add_option("--path", pull_paths, "Optional selected file paths");
+    pull_cmd->add_option("--remote", pull_remote_arg, "Git remote URL override");
+    pull_cmd->add_option("--branch", pull_branch_arg, "Git remote branch override");
+
+    auto* remote_cmd = app.add_subcommand("remote", "Set or show the remote Git URL");
+    std::string remote_url_arg;
+    std::string remote_branch_arg = "main";
+    remote_cmd->add_option("url", remote_url_arg, "Remote repository URL (GitHub/GitLab/Codeberg)");
+    remote_cmd->add_option("--branch", remote_branch_arg, "Remote branch")->default_val("main");
+
+    auto* push_cmd = app.add_subcommand("push", "Push current snapshot to GitHub/GitLab/Codeberg");
+    std::string push_remote_arg;
+    std::string push_branch_arg;
+    push_cmd->add_option("remote", push_remote_arg, "Optional remote URL override");
+    push_cmd->add_option("--branch", push_branch_arg, "Optional remote branch override");
 
     auto* conflicts_cmd = app.add_subcommand("conflicts", "List open conflicts");
     auto* resolve_cmd = app.add_subcommand("resolve", "Resolve an open conflict");
@@ -137,15 +158,25 @@ int main(int argc, char** argv) {
     bisect_cmd->add_option("--bad", bisect_bad, "Known bad snapshot hash")->required();
     bisect_cmd->add_option("--run", bisect_cmd_str, "Test command (0 = good, non-zero = bad)")->required();
 
-    auto* connect_cmd = app.add_subcommand("connect", "Export or import via Git bridge");
+    auto* connect_cmd = app.add_subcommand("connect", "Export, import, push, or pull via Git host");
     std::string connect_dir;
     std::string connect_mode = "export";
-    connect_cmd->add_option("git_dir", connect_dir, "Git repository path")->required();
-    connect_cmd->add_option("--mode", connect_mode, "export | import")->default_val("export");
+    std::string connect_remote;
+    std::string connect_branch = "main";
+    std::string connect_provider;
+    connect_cmd->add_option("git_dir", connect_dir, "Git mirror repository path")->required();
+    connect_cmd->add_option("--mode", connect_mode, "export | import | push | pull")
+        ->default_val("export");
+    connect_cmd->add_option("--remote", connect_remote, "Remote URL (GitHub/GitLab/Codeberg)");
+    connect_cmd->add_option("--branch", connect_branch, "Remote branch")->default_val("main");
+    connect_cmd->add_option("--provider", connect_provider, "github | gitlab | codeberg");
 
-    auto* clone_cmd = app.add_subcommand("clone", "Clone a remote workspace from a Zwirl hub");
-    std::string clone_ws_id;
-    clone_cmd->add_option("workspace_id", clone_ws_id, "Remote workspace UUID")->required();
+    auto* clone_cmd = app.add_subcommand("clone", "Clone a Git repository or Zwirl workspace");
+    std::string clone_target;
+    std::string clone_branch = "main";
+    clone_cmd->add_option("target", clone_target, "Git URL (GitHub/GitLab/Codeberg) or workspace UUID")
+        ->required();
+    clone_cmd->add_option("--branch", clone_branch, "Branch to clone")->default_val("main");
 
     std::string hub_token;
     app.add_option("--token", hub_token, "Hub Bearer auth token");
@@ -199,10 +230,29 @@ int main(int argc, char** argv) {
     }
 
     if (*clone_cmd) {
-        auto wid = zwirl::core::UuidV7::parse(clone_ws_id);
-        if (!wid) {
-            std::cerr << "Error: " << wid.error().message << "\n";
-            return 1;
+        auto wid = zwirl::core::UuidV7::parse(clone_target);
+        if (!wid.ok()) {
+            // Treat as Git URL (GitHub / GitLab / Codeberg / local git repo)
+            zwirl::agent::WorkspaceAgent agent(root);
+            auto init_r = agent.init(owner);
+            if (!init_r) {
+                std::cerr << "Error: " << init_r.error().message << "\n";
+                return 1;
+            }
+            (void)agent.set_remote(clone_target, clone_branch);
+            zwirl::git::GitRemoteConfig rcfg;
+            rcfg.remote_url = clone_target;
+            rcfg.branch = clone_branch;
+            rcfg.token = hub_token;
+            rcfg.provider = zwirl::git::GitHostAdapter::detect_provider(clone_target);
+            const auto mirror_dir = root / ".zwirl" / "git-mirror";
+            auto imp_r = zwirl::git::GitHostAdapter::fetch_and_import(agent, mirror_dir, rcfg);
+            if (!imp_r) {
+                std::cerr << "Error: " << imp_r.error().message << "\n";
+                return 1;
+            }
+            std::cout << "Cloned " << clone_target << " into " << root.string() << "\n";
+            return 0;
         }
         zwirl::agent::WorkspaceAgent agent(root);
         auto init_r = agent.init(owner);
@@ -226,7 +276,7 @@ int main(int argc, char** argv) {
             std::cerr << "Error: clone pull failed\n";
             return 1;
         }
-        std::cout << "Cloned workspace " << clone_ws_id << "\n";
+        std::cout << "Cloned workspace " << clone_target << "\n";
         return 0;
     }
 
@@ -607,7 +657,114 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (*workspaces_cmd) {
+        auto res = agent.list_workspaces();
+        if (!res) {
+            std::cerr << "Error: " << res.error().message << "\n";
+            return 1;
+        }
+        if (json_output) {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& ws : res.value()) {
+                arr.push_back({{"id", ws.id.to_string()},
+                               {"name", ws.name},
+                               {"active", ws.id == agent.config().active_workspace_id}});
+            }
+            std::cout << arr.dump(2) << "\n";
+        } else {
+            for (const auto& ws : res.value()) {
+                const bool active = (ws.id == agent.config().active_workspace_id);
+                std::cout << (active ? "* " : "  ") << ws.name << "\n";
+            }
+        }
+        return 0;
+    }
+
+    if (*remote_cmd) {
+        if (remote_url_arg.empty()) {
+            if (agent.config().remote_url.empty()) {
+                std::cout << "(no remote configured)\n";
+            } else {
+                std::cout << agent.config().remote_url << " (" << agent.config().remote_branch
+                          << ")\n";
+            }
+            return 0;
+        }
+        auto res = agent.set_remote(remote_url_arg, remote_branch_arg);
+        if (!res) {
+            std::cerr << "Error: " << res.error().message << "\n";
+            return 1;
+        }
+        std::cout << "Remote set to " << remote_url_arg << " (" << remote_branch_arg << ")\n";
+        return 0;
+    }
+
+    if (*push_cmd) {
+        const std::string url =
+            push_remote_arg.empty() ? agent.config().remote_url : push_remote_arg;
+        const std::string branch =
+            push_branch_arg.empty() ? agent.config().remote_branch : push_branch_arg;
+        if (url.empty()) {
+            std::cerr << "Error: no remote configured. Run `zwirl remote <url>` first.\n";
+            return 1;
+        }
+        auto st = agent.status();
+        if (!st || !st.value().local_head.has_value()) {
+            auto saved = agent.save("push snapshot");
+            if (!saved) {
+                std::cerr << "Error: " << saved.error().message << "\n";
+                return 1;
+            }
+            st = agent.status();
+        }
+        zwirl::git::GitRemoteConfig rcfg;
+        rcfg.remote_url = url;
+        rcfg.branch = branch;
+        rcfg.token = hub_token;
+        rcfg.provider = zwirl::git::GitHostAdapter::detect_provider(url);
+
+        const auto mirror_dir = root / ".zwirl" / "git-mirror";
+        auto res = zwirl::git::GitHostAdapter::push_snapshot(
+            agent, *st.value().local_head, mirror_dir, rcfg, "Zwirl push");
+        if (!res) {
+            std::cerr << "Error: " << res.error().message << "\n";
+            return 1;
+        }
+        if (res.value().external_push_detected) {
+            std::cerr << "Remote has newer commits. Run `zwirl pull` first to merge safely.\n";
+            return 2;
+        }
+        std::cout << "Pushed " << res.value().commit_oid << " to "
+                  << zwirl::git::GitHostAdapter::provider_name(rcfg.provider) << " (" << branch
+                  << ")\n";
+        return 0;
+    }
+
     if (*pull_cmd) {
+        if (pull_snap_id.empty()) {
+            // Pull from configured Git remote (GitHub / GitLab / Codeberg)
+            const std::string url =
+                pull_remote_arg.empty() ? agent.config().remote_url : pull_remote_arg;
+            const std::string branch =
+                pull_branch_arg.empty() ? agent.config().remote_branch : pull_branch_arg;
+            if (url.empty()) {
+                std::cerr << "Error: no remote configured and no snapshot hash provided.\n";
+                return 1;
+            }
+            zwirl::git::GitRemoteConfig rcfg;
+            rcfg.remote_url = url;
+            rcfg.branch = branch;
+            rcfg.token = hub_token;
+            rcfg.provider = zwirl::git::GitHostAdapter::detect_provider(url);
+            const auto mirror_dir = root / ".zwirl" / "git-mirror";
+            auto res = zwirl::git::GitHostAdapter::fetch_and_import(agent, mirror_dir, rcfg);
+            if (!res) {
+                std::cerr << "Error: " << res.error().message << "\n";
+                return 1;
+            }
+            std::cout << "Pulled and imported " << res.value().snapshot.id.prefixed() << "\n";
+            return 0;
+        }
         auto sid = zwirl::core::Blake3Hash::parse(pull_snap_id);
         auto bid = zwirl::core::Blake3Hash::parse(pull_base_id);
         if (!sid || !bid) {
@@ -812,6 +969,50 @@ int main(int argc, char** argv) {
     }
 
     if (*connect_cmd) {
+        if (connect_mode == "push" || connect_mode == "pull") {
+            if (connect_remote.empty()) {
+                std::cerr << "Error: --remote is required for push/pull\n";
+                return 1;
+            }
+            zwirl::git::GitRemoteConfig rcfg;
+            rcfg.remote_url = connect_remote;
+            rcfg.branch = connect_branch;
+            rcfg.token = hub_token;
+            if (connect_provider == "github") rcfg.provider = zwirl::git::GitProvider::GitHub;
+            else if (connect_provider == "gitlab") rcfg.provider = zwirl::git::GitProvider::GitLab;
+            else if (connect_provider == "codeberg") rcfg.provider = zwirl::git::GitProvider::Codeberg;
+            else rcfg.provider = zwirl::git::GitHostAdapter::detect_provider(connect_remote);
+
+            if (connect_mode == "push") {
+                auto st = agent.status();
+                if (!st || !st.value().local_head.has_value()) {
+                    std::cerr << "Error: no local head snapshot to push\n";
+                    return 1;
+                }
+                auto res = zwirl::git::GitHostAdapter::push_snapshot(
+                    agent, *st.value().local_head, connect_dir, rcfg, "Zwirl push");
+                if (!res) {
+                    std::cerr << "Error: " << res.error().message << "\n";
+                    return 1;
+                }
+                if (res.value().external_push_detected) {
+                    std::cerr << "External commits detected on remote; pull and reconcile first\n";
+                    return 2;
+                }
+                std::cout << "Pushed commit " << res.value().commit_oid << " to "
+                          << zwirl::git::GitHostAdapter::provider_name(rcfg.provider) << "\n";
+            } else {
+                auto res = zwirl::git::GitHostAdapter::fetch_and_import(agent, connect_dir, rcfg);
+                if (!res) {
+                    std::cerr << "Error: " << res.error().message << "\n";
+                    return 1;
+                }
+                std::cout << "Pulled and imported snapshot " << res.value().snapshot.id.prefixed()
+                          << "\n";
+            }
+            return 0;
+        }
+
         if (connect_mode == "export") {
             auto st = agent.status();
             if (!st || !st.value().local_head.has_value()) {

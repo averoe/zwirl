@@ -204,13 +204,22 @@ core::Result<std::string> IpcClient::call(
     payload.push_back('\n');
 
 #ifdef _WIN32
-    if (!WaitNamedPipeA(ep.c_str(), 2000)) {
-        return core::make_error(core::ErrorCode::NotFound, "Agent IPC pipe unavailable");
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        pipe = CreateFileA(ep.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+        if (pipe != INVALID_HANDLE_VALUE) break;
+        const DWORD err = GetLastError();
+        if (err == ERROR_PIPE_BUSY) {
+            WaitNamedPipeA(ep.c_str(), 100);
+        } else if (err == ERROR_FILE_NOT_FOUND) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        } else {
+            break;
+        }
     }
-    HANDLE pipe = CreateFileA(ep.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                              OPEN_EXISTING, 0, nullptr);
     if (pipe == INVALID_HANDLE_VALUE) {
-        return core::make_error(core::ErrorCode::IoError, "Failed to connect to agent pipe");
+        return core::make_error(core::ErrorCode::NotFound, "Agent IPC pipe unavailable");
     }
     DWORD written = 0;
     if (!WriteFile(pipe, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr)) {

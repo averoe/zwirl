@@ -27,7 +27,7 @@ Editors, CLI, TypeScript SDK, CodeSync Connector
 | `agent` | `src/agent` | `WorkspaceAgent` (20 ms grouped commits, 5 s idle checkpoints, rename similarity matching, workspaces, `restore`, `undo`, `annotate`, `bisect`), `IpcServer` / `IpcClient` |
 | `sync` | `src/sync` | `LocalHub`, `HttpSyncHub`, `SyncEngine` (CAS multi-device sync, `fetch`, `review` with lexical interference check, full/selective `pull`, `land` gate), `ReviewManager`, `NotificationManager` |
 | `security` | `src/security` | 11-role RBAC (`AccessController`, explicit deny wins), 72-hour `OfflineLease`, BLAKE3 hash-chained `AuditLog` |
-| `git` | `src/git` | `GitBridge` bidirectional export/import preserving `Zwirl-Change-Id` commit trailers |
+| `git` | `src/git` | `GitBridge` and `GitHostAdapter` for GitHub, GitLab, Codeberg, and generic Git remotes preserving `Zwirl-Change-Id` trailers |
 | `hub` | `src/hub` | Standalone `zwirl-hub` HTTP/1.1 server and 27-table SQL schema (`src/hub/sql/hub_schema.sql`) |
 | `cli` | `src/cli` | `zwirl` command-line interface with `--json` output |
 | `sdk` | `sdk/typescript` | `@zwirl/sdk` TypeScript client and CodeSync connector (`as(actor)`, `reportWrite`) |
@@ -89,9 +89,31 @@ npm test
 
 ---
 
-## CLI Usage
+## CLI Usage and Git Command Mapping
 
-All `zwirl` commands accept `--json` for machine-readable output and `-C <path>` to target a project directory.
+All `zwirl` commands accept `--json` for machine-readable output and `-C <path>` to target a project directory. Zwirl removes Git's staging area and reduces multi-step Git workflows to direct commands:
+
+| Git Command | Zwirl Equivalent | Notes |
+| --- | --- | --- |
+| `git init` | `zwirl init` | Initializes `.zwirl/` and begins tracking |
+| `git clone <url>` | `zwirl clone <url>` | Clones from GitHub/GitLab/Codeberg or a Zwirl Hub workspace |
+| `git status` | `zwirl status` | Shows workspace, head, and tracked files |
+| `git add` | Automatic | Saved files are captured automatically by `zwirl watch` |
+| `git commit -m "msg"` | `zwirl save "msg"` (alias: `zwirl commit`) | Records a permanent named snapshot |
+| `git branch` | `zwirl workspaces` (alias: `zwirl branches`) | Lists all workspaces |
+| `git checkout -b <name>` | `zwirl start <name>` | Creates and switches to a new workspace |
+| `git switch <name>` | `zwirl switch <name>` | Switches workspace, preserving ignored directories |
+| `git log` | `zwirl log` | Displays snapshot and change history |
+| `git diff` | `zwirl diff` | Shows file differences |
+| `git remote add origin <url>` | `zwirl remote <url>` | Saves GitHub/GitLab/Codeberg remote in `.zwirl/config.toml` |
+| `git push` | `zwirl push` / `zwirl share` | `push` syncs to Git host; `share` syncs to Zwirl Hub |
+| `git pull` | `zwirl pull` | Pulls from configured Git remote or Hub snapshot |
+| `git fetch` | `zwirl fetch <workspace_id>` | Downloads teammate snapshots without modifying working files |
+| `git merge` | `zwirl land` | Merges onto protected shared line with build/test gate |
+| `git reset` / `git revert` | `zwirl undo` / `zwirl restore <snap>` | Reverses changes by adding history, never erasing it |
+| `git blame <file>` | `zwirl annotate <file>` | Shows last change and author per line |
+| `git tag <name>` | `zwirl tag [name]` | Creates or lists immutable snapshot tags |
+| `git bisect` | `zwirl bisect --good <g> --bad <b> --run "<cmd>"` | Binary search over snapshots |
 
 ### Project Initialization and Capture
 
@@ -137,6 +159,9 @@ zwirl annotate src/main.cpp
 zwirl tag v0.1.0
 zwirl bisect --good <good-hash> --bad <bad-hash> --run "ctest"
 zwirl connect ./export-git-repo --mode export
+zwirl connect ./git-mirror --mode push --remote https://github.com/owner/repo.git --branch main
+zwirl connect ./git-mirror --mode pull --remote https://gitlab.com/owner/repo.git --branch main
+zwirl connect ./git-mirror --mode push --remote https://codeberg.org/owner/repo.git --branch main
 zwirl env
 zwirl gc
 ```

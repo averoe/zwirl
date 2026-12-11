@@ -1,4 +1,5 @@
 #include "zwirl/git/git_bridge.hpp"
+#include "zwirl/git/git_host.hpp"
 #include "zwirl/security/rbac.hpp"
 
 #include <gtest/gtest.h>
@@ -72,6 +73,99 @@ TEST(GitBridgeTest, ExportAndImportRoundTripPreservesChangeId) {
     ASSERT_TRUE(imp.ok()) << imp.error().message;
     ASSERT_TRUE(imp.value().extracted_change_id.has_value());
     EXPECT_EQ(*imp.value().extracted_change_id, snap.value().change_id);
+
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+}
+
+TEST(GitHostAdapterTest, ProviderDetectionAndApiSpecs) {
+    EXPECT_EQ(GitHostAdapter::detect_provider("https://github.com/averoe/Zwirl.git"),
+              GitProvider::GitHub);
+    EXPECT_EQ(GitHostAdapter::detect_provider("https://gitlab.com/org/proj.git"),
+              GitProvider::GitLab);
+    EXPECT_EQ(GitHostAdapter::detect_provider("https://codeberg.org/user/repo.git"),
+              GitProvider::Codeberg);
+
+    const auto gh = GitHostAdapter::build_pull_request_spec(
+        GitProvider::GitHub, "averoe", "Zwirl", "feat", "main", "Title", "Body");
+    EXPECT_EQ(gh.api_url, "https://api.github.com/repos/averoe/Zwirl/pulls");
+
+    const auto gl = GitHostAdapter::build_pull_request_spec(
+        GitProvider::GitLab, "averoe", "Zwirl", "feat", "main", "Title", "Body");
+    EXPECT_EQ(gl.api_url, "https://gitlab.com/api/v4/projects/averoe%2FZwirl/merge_requests");
+
+    const auto cb = GitHostAdapter::build_pull_request_spec(
+        GitProvider::Codeberg, "averoe", "Zwirl", "feat", "main", "Title", "Body");
+    EXPECT_EQ(cb.api_url, "https://codeberg.org/api/v1/repos/averoe/Zwirl/pulls");
+}
+
+TEST(GitHostAdapterTest, RemotePushPullAndExternalPushProtection) {
+    const auto base_dir = std::filesystem::temp_directory_path() /
+                          ("zwirl_ghost_" + UuidV7::generate().to_string());
+    const auto bare_remote = base_dir / "remote.git";
+    const auto alice_ws = base_dir / "alice_ws";
+    const auto alice_mirror = base_dir / "alice_mirror";
+    const auto bob_clone = base_dir / "bob_clone";
+    const auto charlie_ws = base_dir / "charlie_ws";
+    const auto charlie_mirror = base_dir / "charlie_mirror";
+    std::filesystem::create_directories(bare_remote);
+    std::filesystem::create_directories(alice_ws);
+    std::filesystem::create_directories(charlie_ws);
+
+    ASSERT_EQ(std::system(("git init --bare \"" + bare_remote.string() + "\"").c_str()), 0);
+
+    {
+        std::ofstream(alice_ws / "main.txt") << "v1 from alice\n";
+    }
+    WorkspaceAgent alice(alice_ws);
+    ASSERT_TRUE(alice.init("alice").ok());
+    auto snap1 = alice.save("v1");
+    ASSERT_TRUE(snap1.ok());
+
+    GitRemoteConfig cfg;
+    cfg.provider = GitProvider::GenericGit;
+    cfg.remote_url = bare_remote.string();
+    cfg.branch = "main";
+
+    auto push1 = GitHostAdapter::push_snapshot(alice, snap1.value().id, alice_mirror, cfg, "v1");
+    ASSERT_TRUE(push1.ok()) << push1.error().message;
+    EXPECT_FALSE(push1.value().external_push_detected);
+
+    // Simulate an external Git user (Bob) pushing directly to the bare remote
+    ASSERT_EQ(
+        std::system(("git clone -b main \"" + bare_remote.string() + "\" \"" +
+                     bob_clone.string() + "\"")
+                        .c_str()),
+        0);
+    ASSERT_EQ(std::system(("git -C \"" + bob_clone.string() + "\" config user.name Bob").c_str()),
+              0);
+    ASSERT_EQ(std::system(("git -C \"" + bob_clone.string() + "\" config user.email bob@x").c_str()),
+              0);
+    {
+        std::ofstream(bob_clone / "bob.txt") << "external commit\n";
+    }
+    ASSERT_EQ(std::system(("git -C \"" + bob_clone.string() + "\" add -A").c_str()), 0);
+    ASSERT_EQ(std::system(("git -C \"" + bob_clone.string() + "\" commit -m \"bob external\"")
+                              .c_str()),
+              0);
+    ASSERT_EQ(std::system(("git -C \"" + bob_clone.string() + "\" push origin main").c_str()), 0);
+
+    // Alice tries to push without pulling Bob's external commit -> must refuse to force-push
+    {
+        std::ofstream(alice_ws / "main.txt") << "v2 from alice\n";
+    }
+    auto snap2 = alice.save("v2");
+    ASSERT_TRUE(snap2.ok());
+    auto push2 = GitHostAdapter::push_snapshot(alice, snap2.value().id, alice_mirror, cfg, "v2");
+    ASSERT_TRUE(push2.ok()) << push2.error().message;
+    EXPECT_TRUE(push2.value().external_push_detected);
+
+    // Charlie pulls and imports from the bare remote, receiving Bob's external file
+    WorkspaceAgent charlie(charlie_ws);
+    ASSERT_TRUE(charlie.init("charlie").ok());
+    auto pull_c = GitHostAdapter::fetch_and_import(charlie, charlie_mirror, cfg);
+    ASSERT_TRUE(pull_c.ok()) << pull_c.error().message;
+    EXPECT_TRUE(std::filesystem::exists(charlie_ws / "bob.txt"));
 
     std::error_code ec;
     std::filesystem::remove_all(base_dir, ec);

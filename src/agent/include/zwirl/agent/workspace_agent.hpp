@@ -22,6 +22,8 @@ struct ProjectConfig {
     core::UuidV7 active_workspace_id;
     std::string device_id;
     std::string owner;
+    std::string remote_url;
+    std::string remote_branch{"main"};
 };
 
 struct AgentStatus {
@@ -126,6 +128,8 @@ public:
     [[nodiscard]] store::ObjectStore& objects();
     [[nodiscard]] store::MetaDb& db();
     [[nodiscard]] const ProjectConfig& config() const noexcept;
+    [[nodiscard]] const std::filesystem::path& project_root() const noexcept;
+    [[nodiscard]] core::Result<void> set_remote(std::string remote_url, std::string branch = "main");
 
 private:
     struct Impl;

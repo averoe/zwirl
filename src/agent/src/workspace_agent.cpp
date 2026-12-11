@@ -74,6 +74,8 @@ core::Result<void> write_config_toml(const std::filesystem::path& path, const Pr
         {"active_workspace_id", cfg.active_workspace_id.to_string()},
         {"device_id", cfg.device_id},
         {"owner", cfg.owner},
+        {"remote_url", cfg.remote_url},
+        {"remote_branch", cfg.remote_branch},
     };
 
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -112,6 +114,8 @@ core::Result<ProjectConfig> read_config_toml(const std::filesystem::path& path) 
             wid.value(),
             *dev_str,
             owner_str.value_or("local"),
+            tbl["remote_url"].value_or(std::string{}),
+            tbl["remote_branch"].value_or(std::string{"main"}),
         };
     } catch (const toml::parse_error& err) {
         return core::make_error(core::ErrorCode::InvalidArgument,
@@ -1328,6 +1332,16 @@ store::MetaDb& WorkspaceAgent::db() {
 
 const ProjectConfig& WorkspaceAgent::config() const noexcept {
     return impl_->config;
+}
+
+const std::filesystem::path& WorkspaceAgent::project_root() const noexcept {
+    return impl_->project_root;
+}
+
+core::Result<void> WorkspaceAgent::set_remote(std::string remote_url, std::string branch) {
+    impl_->config.remote_url = std::move(remote_url);
+    impl_->config.remote_branch = std::move(branch);
+    return write_config_toml(impl_->zwirl_dir / "config.toml", impl_->config);
 }
 
 }  // namespace zwirl::agent

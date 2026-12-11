@@ -1,5 +1,6 @@
 add_library(zwirl_git STATIC
     src/git_bridge.cpp
+    src/git_host.cpp
 )
 
 target_include_directories(zwirl_git
