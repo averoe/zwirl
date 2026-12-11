@@ -1,0 +1,30 @@
+add_executable(zwirl_tests
+    test_core.cpp
+    test_store.cpp
+    test_capture.cpp
+    test_agent_durability.cpp
+    test_workspaces.cpp
+    test_merge.cpp
+    test_sync.cpp
+    test_structural_merge.cpp
+    test_landing.cpp
+    test_security_and_git.cpp
+    test_history_and_scale.cpp
+    test_ipc_and_hub.cpp
+    test_eval_and_fault.cpp
+)
+
+target_link_libraries(zwirl_tests
+    PRIVATE
+        zwirl_agent
+        zwirl_merge
+        zwirl_sync
+        zwirl_security
+        zwirl_git
+        zwirl_hub_lib
+        zwirl_compiler_flags
+        GTest::gtest_main
+)
+
+include(GoogleTest)
+gtest_discover_tests(zwirl_tests)

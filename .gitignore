@@ -1,0 +1,14 @@
+build/
+out/
+.vs/
+.vscode/
+.zwirl/
+vcpkg_installed/
+sdk/typescript/node_modules/
+sdk/typescript/dist/
+CMakeUserPresets.json
+*.user
+*.suo
+*.pdb
+*.ilk
+compile_commands.json
