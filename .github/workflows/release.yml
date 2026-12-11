@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-binaries:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            preset: default
+            artifact_name: zwirl-linux-x64
+            binary_name: zwirl
+            hub_binary_name: zwirl-hub
+          - os: macos-latest
+            preset: default
+            artifact_name: zwirl-macos-x64
+            binary_name: zwirl
+            hub_binary_name: zwirl-hub
+          - os: windows-latest
+            preset: default
+            artifact_name: zwirl-windows-x64
+            binary_name: zwirl.exe
+            hub_binary_name: zwirl-hub.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build pkg-config curl zip unzip tar
+
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja pkg-config
+
+      - name: Setup vcpkg (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          if [ -d "$VCPKG_INSTALLATION_ROOT" ]; then
+            echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+          else
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git "$HOME/vcpkg"
+            "$HOME/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+            echo "VCPKG_ROOT=$HOME/vcpkg" >> "$GITHUB_ENV"
+          fi
+
+      - name: Setup vcpkg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Test-Path "$env:VCPKG_INSTALLATION_ROOT") {
+            "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git "$env:USERPROFILE\vcpkg"
+            & "$env:USERPROFILE\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
+            "VCPKG_ROOT=$env:USERPROFILE\vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} --config Release
+
+      - name: Package binaries (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          cp build/${{ matrix.preset }}/src/cli/${{ matrix.binary_name }} dist/
+          cp build/${{ matrix.preset }}/src/hub/${{ matrix.hub_binary_name }} dist/
+          cp LICENSE dist/
+          cp README.md dist/
+          cp THIRD_PARTY_NOTICES dist/
+          cd dist
+          tar -czf ../${{ matrix.artifact_name }}.tar.gz .
+          cd ..
+          sha256sum ${{ matrix.artifact_name }}.tar.gz > ${{ matrix.artifact_name }}.tar.gz.sha256
+
+      - name: Package binaries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist
+          Copy-Item build\${{ matrix.preset }}\src\cli\Release\${{ matrix.binary_name }} dist\
+          Copy-Item build\${{ matrix.preset }}\src\hub\Release\${{ matrix.hub_binary_name }} dist\
+          Copy-Item LICENSE dist\
+          Copy-Item README.md dist\
+          Copy-Item THIRD_PARTY_NOTICES dist\
+          Compress-Archive -Path dist\* -DestinationPath ${{ matrix.artifact_name }}.zip
+          (Get-FileHash ${{ matrix.artifact_name }}.zip -Algorithm SHA256).Hash.ToLower() + "  ${{ matrix.artifact_name }}.zip" | Out-File -Encoding ASCII ${{ matrix.artifact_name }}.zip.sha256
+
+      - name: Upload artifact (Unix)
+        if: runner.os != 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            ${{ matrix.artifact_name }}.tar.gz
+            ${{ matrix.artifact_name }}.tar.gz.sha256
+
+      - name: Upload artifact (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            ${{ matrix.artifact_name }}.zip
+            ${{ matrix.artifact_name }}.zip.sha256
+
+  create-release:
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create SHA256SUMS file
+        run: |
+          cd artifacts
+          find . -name "*.sha256" -exec cat {} \; > ../SHA256SUMS
+          cd ..
+
+      - name: Extract version from tag
+        id: get_version
+        run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          draft: false
+          prerelease: ${{ contains(github.ref, 'rc') || contains(github.ref, 'alpha') || contains(github.ref, 'beta') }}
+          generate_release_notes: true
+          files: |
+            artifacts/**/*.tar.gz
+            artifacts/**/*.zip
+            SHA256SUMS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

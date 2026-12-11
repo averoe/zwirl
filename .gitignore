@@ -3,9 +3,11 @@ out/
 .vs/
 .vscode/
 .zwirl/
+.kiro/
 vcpkg_installed/
 sdk/typescript/node_modules/
 sdk/typescript/dist/
+npm-packages/*/bin/zwirl*
 CMakeUserPresets.json
 *.user
 *.suo

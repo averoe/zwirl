@@ -1,0 +1,14 @@
+{
+  "name": "@zwirl/windows-x64",
+  "version": "0.1.0",
+  "description": "Zwirl native binaries for Windows x64",
+  "os": ["win32"],
+  "cpu": ["x64"],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/averoe/zwirl.git"
+  },
+  "files": ["bin/*"],
+  "keywords": ["zwirl", "version-control", "collaboration", "local-first"]
+}

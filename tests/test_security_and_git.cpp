@@ -79,7 +79,7 @@ TEST(GitBridgeTest, ExportAndImportRoundTripPreservesChangeId) {
 }
 
 TEST(GitHostAdapterTest, ProviderDetectionAndApiSpecs) {
-    EXPECT_EQ(GitHostAdapter::detect_provider("https://github.com/averoe/Zwirl.git"),
+    EXPECT_EQ(GitHostAdapter::detect_provider("https://github.com/averoe/zwirl.git"),
               GitProvider::GitHub);
     EXPECT_EQ(GitHostAdapter::detect_provider("https://gitlab.com/org/proj.git"),
               GitProvider::GitLab);
@@ -87,8 +87,8 @@ TEST(GitHostAdapterTest, ProviderDetectionAndApiSpecs) {
               GitProvider::Codeberg);
 
     const auto gh = GitHostAdapter::build_pull_request_spec(
-        GitProvider::GitHub, "averoe", "Zwirl", "feat", "main", "Title", "Body");
-    EXPECT_EQ(gh.api_url, "https://api.github.com/repos/averoe/Zwirl/pulls");
+        GitProvider::GitHub, "averoe", "zwirl", "feat", "main", "Title", "Body");
+    EXPECT_EQ(gh.api_url, "https://api.github.com/repos/averoe/zwirl/pulls");
 
     const auto gl = GitHostAdapter::build_pull_request_spec(
         GitProvider::GitLab, "averoe", "Zwirl", "feat", "main", "Title", "Body");
