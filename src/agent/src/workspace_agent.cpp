@@ -6,6 +6,7 @@
 #include <spdlog/spdlog.h>
 #include <toml++/toml.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <fstream>
@@ -677,6 +678,7 @@ core::Result<core::SnapshotRecord> WorkspaceAgent::create_checkpoint() {
         change_id,
         std::move(authors),
         core::SnapshotKind::Checkpoint,
+        std::nullopt,
     };
 
     auto ins_res = impl_->db.insert_snapshot(snap);
@@ -689,7 +691,8 @@ core::Result<core::SnapshotRecord> WorkspaceAgent::create_checkpoint() {
     return snap;
 }
 
-core::Result<core::SnapshotRecord> WorkspaceAgent::save(std::string message) {
+core::Result<core::SnapshotRecord> WorkspaceAgent::save(
+    std::string message, std::optional<core::ExecutionState> execution) {
     auto scan_res = scan_and_commit();
     if (!scan_res) return scan_res.error();
 
@@ -742,8 +745,30 @@ core::Result<core::SnapshotRecord> WorkspaceAgent::save(std::string message) {
     }
     std::vector<std::string> authors{impl_->config.owner};
 
+    // Capture dependency manifests + optional execution state into StateMetadata
+    std::optional<core::Blake3Hash> state_meta_hash;
+    const auto envs = detect_environments();
+    if (execution.has_value() || !envs.empty()) {
+        core::StateMetadata meta;
+        meta.execution = std::move(execution);
+        for (const auto& env : envs) {
+            core::DependencySpec ds;
+            ds.ecosystem = env.ecosystem;
+            ds.manifest_path = env.manifest_file;
+            ds.install_command = env.install_command;
+            auto mh = core::Blake3Hash::from_file(impl_->project_root / env.manifest_file);
+            if (mh) ds.manifest_hash = mh.value();
+            meta.dependencies.push_back(std::move(ds));
+        }
+        const std::string meta_json = core::serialize_state_metadata(meta);
+        auto mh_res = impl_->objects.put_bytes(
+            std::as_bytes(std::span{meta_json.data(), meta_json.size()}));
+        if (mh_res) state_meta_hash = mh_res.value();
+    }
+
     const std::string snap_body = core::serialize_snapshot_body(
-        tree_hash_res.value(), parents, saved_change.id, authors, core::SnapshotKind::Saved);
+        tree_hash_res.value(), parents, saved_change.id, authors, core::SnapshotKind::Saved,
+        state_meta_hash);
     auto snap_id_res = impl_->objects.put_bytes(
         std::as_bytes(std::span{snap_body.data(), snap_body.size()}));
     if (!snap_id_res) return snap_id_res.error();
@@ -755,6 +780,7 @@ core::Result<core::SnapshotRecord> WorkspaceAgent::save(std::string message) {
         saved_change.id,
         std::move(authors),
         core::SnapshotKind::Saved,
+        state_meta_hash,
     };
 
     auto ins_res = impl_->db.insert_snapshot(snap);
@@ -765,6 +791,140 @@ core::Result<core::SnapshotRecord> WorkspaceAgent::save(std::string message) {
     if (!ws_up) return ws_up.error();
 
     return snap;
+}
+
+core::Result<LoadedState> WorkspaceAgent::load_state(
+    const core::Blake3Hash& snapshot_id, bool recreate_env) {
+    auto rest_res = restore(snapshot_id, std::nullopt);
+    if (!rest_res) return rest_res.error();
+
+    auto target_snap_res = impl_->db.get_snapshot(snapshot_id);
+    if (!target_snap_res || !target_snap_res.value().has_value()) {
+        return core::make_error(core::ErrorCode::NotFound, "Snapshot not found");
+    }
+    const auto& snap = *target_snap_res.value();
+
+    LoadedState loaded;
+    loaded.snapshot = rest_res.value();
+
+    if (snap.state_meta.has_value()) {
+        auto mb = impl_->objects.get_bytes(*snap.state_meta);
+        if (mb) {
+            auto meta_res = core::deserialize_state_metadata(mb.value());
+            if (meta_res) {
+                loaded.state_metadata = std::move(meta_res.value());
+                if (recreate_env) {
+                    bool all_ok = true;
+                    for (const auto& dep : loaded.state_metadata->dependencies) {
+                        if (dep.install_command.empty()) continue;
+                        const std::string cmd =
+                            "cd \"" + impl_->project_root.string() + "\" && " + dep.install_command;
+                        if (std::system(cmd.c_str()) != 0) {
+                            all_ok = false;
+                        }
+                    }
+                    loaded.env_recreated = all_ok && !loaded.state_metadata->dependencies.empty();
+                }
+            }
+        }
+    }
+
+    return loaded;
+}
+
+core::Result<core::WorkspaceRecord> WorkspaceAgent::fork_workspace_from_snapshot(
+    const core::Blake3Hash& snapshot_id, std::string name, std::string owner) {
+    auto existing = impl_->db.get_workspace_by_name(name);
+    if (!existing) return existing.error();
+    if (existing.value().has_value()) {
+        return core::make_error(core::ErrorCode::AlreadyExists,
+                                "Workspace already exists: " + name);
+    }
+
+    auto snap_res = impl_->db.get_snapshot(snapshot_id);
+    if (!snap_res || !snap_res.value().has_value()) {
+        return core::make_error(core::ErrorCode::NotFound, "Snapshot not found for fork");
+    }
+
+    auto cp_res = create_checkpoint();
+    if (!cp_res) return cp_res.error();
+
+    auto cur_files_res = impl_->db.list_files(impl_->config.active_workspace_id);
+    if (!cur_files_res) return cur_files_res.error();
+
+    auto tb = impl_->objects.get_bytes(snap_res.value()->tree);
+    if (!tb) return tb.error();
+    auto target_tree = core::TreeObject::deserialize(tb.value());
+    if (!target_tree) return target_tree.error();
+
+    auto write_res = write_tree_to_disk(
+        impl_->project_root, impl_->objects, target_tree.value().entries, cur_files_res.value());
+    if (!write_res) return write_res.error();
+
+    core::WorkspaceRecord ws;
+    ws.id = core::UuidV7::generate();
+    ws.name = std::move(name);
+    ws.owner = std::move(owner);
+    ws.base = snapshot_id;
+    ws.local_head = snapshot_id;
+    ws.state = "active";
+
+    auto up_ws = impl_->db.upsert_workspace(ws);
+    if (!up_ws) return up_ws.error();
+
+    std::vector<core::FileEntry> new_files;
+    new_files.reserve(target_tree.value().entries.size());
+    for (const auto& te : target_tree.value().entries) {
+        new_files.push_back(core::FileEntry{
+            te.file_id, ws.id, te.path, te.hash, te.size, 0, te.mode});
+    }
+    auto rep_res = impl_->db.replace_workspace_files(ws.id, new_files);
+    if (!rep_res) return rep_res.error();
+
+    core::ChangeRecord ch;
+    ch.id = core::UuidV7::generate();
+    ch.workspace_id = ws.id;
+    ch.state = core::ChangeState::Open;
+    auto up_ch = impl_->db.upsert_change(ch);
+    if (!up_ch) return up_ch.error();
+
+    impl_->config.active_workspace_id = ws.id;
+    auto cfg_res = write_config_toml(impl_->zwirl_dir / "config.toml", impl_->config);
+    if (!cfg_res) return cfg_res.error();
+
+    return ws;
+}
+
+core::Result<std::vector<GraphNode>> WorkspaceAgent::snapshot_graph() {
+    auto snaps_res = impl_->db.list_all_snapshots();
+    if (!snaps_res) return snaps_res.error();
+
+    auto ws_res = impl_->db.list_workspaces();
+    if (!ws_res) return ws_res.error();
+
+    std::unordered_map<std::string, std::vector<std::string>> head_map;
+    for (const auto& ws : ws_res.value()) {
+        if (ws.local_head.has_value()) {
+            head_map[ws.local_head->prefixed()].push_back(ws.name);
+        }
+    }
+
+    std::vector<GraphNode> out;
+    out.reserve(snaps_res.value().size());
+    for (const auto& s : snaps_res.value()) {
+        GraphNode node;
+        node.snapshot_id = s.id;
+        node.parents = s.parents;
+        node.change_id = s.change_id;
+        node.kind = s.kind;
+        node.authors = s.authors;
+        node.has_state_meta = s.state_meta.has_value();
+        if (auto it = head_map.find(s.id.prefixed()); it != head_map.end()) {
+            node.workspace_heads = it->second;
+        }
+        out.push_back(std::move(node));
+    }
+    return out;
 }
 
 core::Result<core::WorkspaceRecord> WorkspaceAgent::start_workspace(
@@ -991,6 +1151,7 @@ core::Result<core::SnapshotRecord> WorkspaceAgent::restore(
         ch.id,
         std::move(authors),
         core::SnapshotKind::Restore,
+        std::nullopt,
     };
     auto ins_res = impl_->db.insert_snapshot(snap);
     if (!ins_res) return ins_res.error();

@@ -18,6 +18,8 @@ target_link_libraries(zwirl_sync
         zwirl_merge
         zwirl_agent
         zwirl_compiler_flags
+        SQLite3::SQLite3
+        nlohmann_json::nlohmann_json
 )
 
 if(WIN32)

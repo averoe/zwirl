@@ -18,6 +18,7 @@
 #endif
 #include <windows.h>
 #else
+#include <cstdio>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>

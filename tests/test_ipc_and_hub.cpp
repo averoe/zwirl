@@ -155,3 +155,36 @@ TEST(HooksTest, UserConfiguredHookRunsAndCanBlock) {
     EXPECT_TRUE(runner.run("pre_save", dir.path()).ok());
     EXPECT_FALSE(runner.run("pre_share", dir.path()).ok());
 }
+
+TEST(HubPersistenceTest, KafkaLogAndHeadsSurviveRestartAndReplay) {
+    TempDir hub_dir("persist_hub");
+    TempDir dev_dir("persist_dev");
+
+    {
+        std::ofstream(dev_dir.path() / "x.txt") << "persistent event\n";
+    }
+    WorkspaceAgent dev(dev_dir.path());
+    ASSERT_TRUE(dev.init("alice").ok());
+    ASSERT_TRUE(dev.save("first").ok());
+
+    {
+        LocalHub hub1(hub_dir.path());
+        ASSERT_TRUE(hub1.init().ok());
+        auto s = SyncEngine::sync_workspace(dev, hub1);
+        ASSERT_TRUE(s.ok());
+        EXPECT_TRUE(s.value().synced);
+    }
+
+    // Reopen LocalHub on the same directory -> heads and event log must persist
+    LocalHub hub2(hub_dir.path());
+    ASSERT_TRUE(hub2.init().ok());
+    auto w = hub2.hello(HelloMessage{dev.config().project_id, dev.config().active_workspace_id,
+                                     dev.config().device_id, std::nullopt, std::nullopt, 0});
+    ASSERT_TRUE(w.ok());
+    EXPECT_TRUE(w.value().workspace_head.has_value());
+
+    auto replayed = hub2.replay_events(dev.config().project_id, 0);
+    ASSERT_TRUE(replayed.ok());
+    ASSERT_FALSE(replayed.value().empty());
+    EXPECT_EQ(replayed.value()[0].server_seq, 1u);
+}

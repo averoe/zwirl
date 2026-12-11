@@ -30,11 +30,11 @@ jobs:
 
       - name: Install build tools (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build pkg-config
+        run: sudo apt-get update && sudo apt-get install -y ninja-build pkg-config curl zip unzip tar
 
       - name: Install build tools (macOS)
         if: runner.os == 'macOS'
-        run: brew install ninja
+        run: brew install ninja pkg-config
 
       - name: Setup vcpkg (Unix)
         if: runner.os != 'Windows'

@@ -12,6 +12,7 @@ add_executable(zwirl_tests
     test_history_and_scale.cpp
     test_ipc_and_hub.cpp
     test_eval_and_fault.cpp
+    test_state_graph.cpp
 )
 
 target_link_libraries(zwirl_tests

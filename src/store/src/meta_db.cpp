@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS snapshots (
     parents TEXT NOT NULL,
     change_id TEXT NOT NULL,
     authors TEXT NOT NULL,
-    kind TEXT NOT NULL
+    kind TEXT NOT NULL,
+    state_meta TEXT
 );
 
 CREATE TABLE IF NOT EXISTS files (
@@ -229,6 +230,9 @@ core::Result<void> MetaDb::open() {
 
     res = exec_sql(impl_->db, kSchemaSql);
     if (!res) return res;
+
+    // Safe migration for pre-existing DBs without state_meta column
+    (void)exec_sql(impl_->db, "ALTER TABLE snapshots ADD COLUMN state_meta TEXT;");
 
     res = exec_sql(impl_->db,
                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) "
@@ -858,8 +862,8 @@ core::Result<void> MetaDb::insert_snapshot(const core::SnapshotRecord& snap) {
     StmtGuard stmt;
     if (sqlite3_prepare_v2(
             impl_->db,
-            "INSERT OR IGNORE INTO snapshots (id, tree, parents, change_id, authors, kind) "
-            "VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+            "INSERT OR IGNORE INTO snapshots (id, tree, parents, change_id, authors, kind, state_meta) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
             -1, stmt.out(), nullptr) != SQLITE_OK) {
         return core::make_error(core::ErrorCode::DatabaseError, sqlite3_errmsg(impl_->db));
     }
@@ -880,6 +884,7 @@ core::Result<void> MetaDb::insert_snapshot(const core::SnapshotRecord& snap) {
     bind_text(stmt.get(), 4, cid);
     bind_text(stmt.get(), 5, authors_json);
     bind_text(stmt.get(), 6, core::to_string(snap.kind));
+    bind_opt_hash(stmt.get(), 7, snap.state_meta);
 
     if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
         return core::make_error(core::ErrorCode::DatabaseError, sqlite3_errmsg(impl_->db));
@@ -896,7 +901,7 @@ core::Result<std::optional<core::SnapshotRecord>> MetaDb::get_snapshot(
     StmtGuard stmt;
     if (sqlite3_prepare_v2(
             impl_->db,
-            "SELECT tree, parents, change_id, authors, kind FROM snapshots WHERE id = ?1;",
+            "SELECT tree, parents, change_id, authors, kind, state_meta FROM snapshots WHERE id = ?1;",
             -1, stmt.out(), nullptr) != SQLITE_OK) {
         return core::make_error(core::ErrorCode::DatabaseError, sqlite3_errmsg(impl_->db));
     }
@@ -919,6 +924,7 @@ core::Result<std::optional<core::SnapshotRecord>> MetaDb::get_snapshot(
     snap.tree = tree.value();
     snap.change_id = cid.value();
     snap.kind = core::parse_snapshot_kind(col_text(stmt.get(), 4));
+    snap.state_meta = col_opt_hash(stmt.get(), 5);
 
     const auto p_json = nlohmann::json::parse(col_text(stmt.get(), 1), nullptr, false);
     if (p_json.is_array()) {
@@ -938,6 +944,60 @@ core::Result<std::optional<core::SnapshotRecord>> MetaDb::get_snapshot(
     }
 
     return std::optional<core::SnapshotRecord>{std::move(snap)};
+}
+
+core::Result<std::vector<core::SnapshotRecord>> MetaDb::list_all_snapshots() {
+    if (impl_->db == nullptr) {
+        return core::make_error(core::ErrorCode::DatabaseError, "Database not open");
+    }
+
+    StmtGuard stmt;
+    if (sqlite3_prepare_v2(
+            impl_->db,
+            "SELECT id, tree, parents, change_id, authors, kind, state_meta FROM snapshots ORDER BY rowid ASC;",
+            -1, stmt.out(), nullptr) != SQLITE_OK) {
+        return core::make_error(core::ErrorCode::DatabaseError, sqlite3_errmsg(impl_->db));
+    }
+
+    std::vector<core::SnapshotRecord> out;
+    while (true) {
+        const int rc = sqlite3_step(stmt.get());
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_ROW) {
+            return core::make_error(core::ErrorCode::DatabaseError, sqlite3_errmsg(impl_->db));
+        }
+
+        auto id = core::Blake3Hash::parse(col_text(stmt.get(), 0));
+        auto tree = core::Blake3Hash::parse(col_text(stmt.get(), 1));
+        auto cid = core::UuidV7::parse(col_text(stmt.get(), 3));
+        if (!id || !tree || !cid) continue;
+
+        core::SnapshotRecord snap;
+        snap.id = id.value();
+        snap.tree = tree.value();
+        snap.change_id = cid.value();
+        snap.kind = core::parse_snapshot_kind(col_text(stmt.get(), 5));
+        snap.state_meta = col_opt_hash(stmt.get(), 6);
+
+        const auto p_json = nlohmann::json::parse(col_text(stmt.get(), 2), nullptr, false);
+        if (p_json.is_array()) {
+            for (const auto& p : p_json) {
+                if (p.is_string()) {
+                    if (auto h = core::Blake3Hash::parse(p.get<std::string>())) {
+                        snap.parents.push_back(h.value());
+                    }
+                }
+            }
+        }
+        const auto a_json = nlohmann::json::parse(col_text(stmt.get(), 4), nullptr, false);
+        if (a_json.is_array()) {
+            for (const auto& a : a_json) {
+                if (a.is_string()) snap.authors.push_back(a.get<std::string>());
+            }
+        }
+        out.push_back(std::move(snap));
+    }
+    return out;
 }
 
 core::Result<void> MetaDb::upsert_conflict(const ConflictRecord& c) {

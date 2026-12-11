@@ -76,6 +76,27 @@ struct SnapshotRecord {
     UuidV7 change_id;
     std::vector<std::string> authors;
     SnapshotKind kind{SnapshotKind::Checkpoint};
+    std::optional<Blake3Hash> state_meta;  // ExecutionState + DependencySpec manifest hash
+};
+
+struct ExecutionState {
+    std::string command;
+    int exit_code{0};
+    std::optional<Blake3Hash> stdout_hash;
+    std::optional<Blake3Hash> stderr_hash;
+    std::string working_dir;
+};
+
+struct DependencySpec {
+    std::string ecosystem;
+    std::string manifest_path;
+    std::optional<Blake3Hash> manifest_hash;
+    std::string install_command;
+};
+
+struct StateMetadata {
+    std::optional<ExecutionState> execution;
+    std::vector<DependencySpec> dependencies;
 };
 
 struct JournalEvent {

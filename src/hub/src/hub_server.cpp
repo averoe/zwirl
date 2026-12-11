@@ -61,6 +61,9 @@ std::string make_http_response(int status,
                                std::string_view body) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
+        << "Access-Control-Allow-Origin: *\r\n"
+        << "Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS\r\n"
+        << "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
         << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << "Connection: close\r\n\r\n";
@@ -91,6 +94,9 @@ struct HubServer::Impl {
                                std::string_view target,
                                const std::string& auth_header,
                                std::string_view body) {
+        if (method == "OPTIONS") {
+            return make_http_response(204, "No Content", "text/plain", "");
+        }
         if (target == "/healthz" && method == "GET") {
             return make_http_response(200, "OK", "application/json", R"({"status":"ok"})");
         }
@@ -381,8 +387,13 @@ struct HubServer::Impl {
         std::size_t header_end = std::string::npos;
         std::size_t content_length = 0;
 
+#ifdef _WIN32
         while (raw.size() < config.max_body_bytes + 16384) {
             const int n = ::recv(client, buf, sizeof(buf), 0);
+#else
+        while (raw.size() < config.max_body_bytes + 16384) {
+            const ssize_t n = ::recv(client, buf, sizeof(buf), 0);
+#endif
             if (n <= 0) break;
             raw.append(buf, static_cast<std::size_t>(n));
             if (header_end == std::string::npos) {
@@ -446,8 +457,12 @@ struct HubServer::Impl {
         const std::string resp = handle_request(method, target, auth_header, body);
         std::size_t sent = 0;
         while (sent < resp.size()) {
+#ifdef _WIN32
             const int n = ::send(client, resp.data() + sent,
                                  static_cast<int>(resp.size() - sent), 0);
+#else
+            const ssize_t n = ::send(client, resp.data() + sent, resp.size() - sent, 0);
+#endif
             if (n <= 0) break;
             sent += static_cast<std::size_t>(n);
         }

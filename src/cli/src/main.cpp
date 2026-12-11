@@ -16,6 +16,7 @@
 #include <csignal>
 #include <filesystem>
 #include <iostream>
+#include <set>
 #include <thread>
 
 namespace {
@@ -57,11 +58,25 @@ int main(int argc, char** argv) {
     auto* save_cmd = app.add_subcommand("save", "Save a named snapshot of the current change");
     save_cmd->alias("commit");
     std::string save_msg;
+    std::string save_exec_cmd;
     save_cmd->add_option("message", save_msg, "Change message")->required();
+    save_cmd->add_option("--exec", save_exec_cmd, "Optional command to run and record execution state");
 
     auto* start_cmd = app.add_subcommand("start", "Create and switch to a new workspace");
     std::string start_name;
+    std::string start_from_snap;
+    std::string start_owner = "local";
     start_cmd->add_option("name", start_name, "Workspace name")->required();
+    start_cmd->add_option("--from", start_from_snap, "Fork from specific snapshot hash");
+    start_cmd->add_option("--owner", start_owner, "Workspace owner")->default_val("local");
+
+    auto* load_cmd = app.add_subcommand("load", "Load a saved state (code, execution, dependencies)");
+    std::string load_snap;
+    bool load_recreate_env = false;
+    load_cmd->add_option("snapshot", load_snap, "Snapshot hash")->required();
+    load_cmd->add_flag("--recreate-env", load_recreate_env, "Recreate dependency environment");
+
+    auto* graph_cmd = app.add_subcommand("graph", "Display the snapshot DAG tree across workspaces");
 
     auto* switch_cmd = app.add_subcommand("switch", "Switch to an existing workspace");
     std::string switch_name;
@@ -325,7 +340,17 @@ int main(int argc, char** argv) {
             std::cerr << "Error: " << h_res.error().message << "\n";
             return 1;
         }
-        auto res = agent.save(save_msg);
+        std::optional<zwirl::core::ExecutionState> exec_state;
+        if (!save_exec_cmd.empty()) {
+            const std::string cmd = "cd \"" + root.string() + "\" && " + save_exec_cmd;
+            const int rc = std::system(cmd.c_str());
+            zwirl::core::ExecutionState es;
+            es.command = save_exec_cmd;
+            es.exit_code = rc;
+            es.working_dir = root.string();
+            exec_state = std::move(es);
+        }
+        auto res = agent.save(save_msg, std::move(exec_state));
         if (!res) {
             std::cerr << "Error: " << res.error().message << "\n";
             return 1;
@@ -336,6 +361,7 @@ int main(int argc, char** argv) {
                 {"snapshot_id", snap.id.prefixed()},
                 {"change_id", snap.change_id.to_string()},
                 {"message", save_msg},
+                {"state_meta", snap.state_meta ? snap.state_meta->prefixed() : ""},
             }
                              .dump(2)
                       << "\n";
@@ -346,7 +372,14 @@ int main(int argc, char** argv) {
     }
 
     if (*start_cmd) {
-        auto res = agent.start_workspace(start_name);
+        zwirl::core::Result<zwirl::core::WorkspaceRecord> res =
+            start_from_snap.empty()
+                ? agent.start_workspace(start_name, start_owner)
+                : [&]() -> zwirl::core::Result<zwirl::core::WorkspaceRecord> {
+                      auto h = zwirl::core::Blake3Hash::parse(start_from_snap);
+                      if (!h) return h.error();
+                      return agent.fork_workspace_from_snapshot(h.value(), start_name, start_owner);
+                  }();
         if (!res) {
             std::cerr << "Error: " << res.error().message << "\n";
             return 1;
@@ -360,6 +393,91 @@ int main(int argc, char** argv) {
                       << "\n";
         } else {
             std::cout << "Switched to new workspace '" << res.value().name << "'\n";
+        }
+        return 0;
+    }
+
+    if (*load_cmd) {
+        auto h = zwirl::core::Blake3Hash::parse(load_snap);
+        if (!h) {
+            std::cerr << "Error: " << h.error().message << "\n";
+            return 1;
+        }
+        auto res = agent.load_state(h.value(), load_recreate_env);
+        if (!res) {
+            std::cerr << "Error: " << res.error().message << "\n";
+            return 1;
+        }
+        const auto& loaded = res.value();
+        if (json_output) {
+            nlohmann::json j{
+                {"snapshot_id", loaded.snapshot.id.prefixed()},
+                {"env_recreated", loaded.env_recreated},
+            };
+            if (loaded.state_metadata.has_value()) {
+                if (loaded.state_metadata->execution.has_value()) {
+                    j["execution"] = {
+                        {"command", loaded.state_metadata->execution->command},
+                        {"exit_code", loaded.state_metadata->execution->exit_code},
+                    };
+                }
+                nlohmann::json deps = nlohmann::json::array();
+                for (const auto& d : loaded.state_metadata->dependencies) {
+                    deps.push_back({{"ecosystem", d.ecosystem}, {"manifest", d.manifest_path}});
+                }
+                j["dependencies"] = std::move(deps);
+            }
+            std::cout << j.dump(2) << "\n";
+        } else {
+            std::cout << "Loaded state " << loaded.snapshot.id.prefixed() << "\n";
+            if (loaded.state_metadata.has_value()) {
+                if (loaded.state_metadata->execution.has_value()) {
+                    std::cout << "  Execution: " << loaded.state_metadata->execution->command
+                              << " (exit " << loaded.state_metadata->execution->exit_code << ")\n";
+                }
+                for (const auto& d : loaded.state_metadata->dependencies) {
+                    std::cout << "  Dependency: " << d.ecosystem << " (" << d.manifest_path
+                              << ")\n";
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (*graph_cmd) {
+        auto res = agent.snapshot_graph();
+        if (!res) {
+            std::cerr << "Error: " << res.error().message << "\n";
+            return 1;
+        }
+        if (json_output) {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& n : res.value()) {
+                nlohmann::json pa = nlohmann::json::array();
+                for (const auto& p : n.parents) pa.push_back(p.prefixed());
+                arr.push_back({{"snapshot_id", n.snapshot_id.prefixed()},
+                               {"parents", std::move(pa)},
+                               {"kind", zwirl::core::to_string(n.kind)},
+                               {"authors", n.authors},
+                               {"workspace_heads", n.workspace_heads},
+                               {"has_state_meta", n.has_state_meta}});
+            }
+            std::cout << arr.dump(2) << "\n";
+        } else {
+            for (const auto& n : res.value()) {
+                std::cout << "* " << n.snapshot_id.prefixed().substr(0, 15) << " ["
+                          << zwirl::core::to_string(n.kind) << "]";
+                if (!n.workspace_heads.empty()) {
+                    std::cout << " (";
+                    for (std::size_t i = 0; i < n.workspace_heads.size(); ++i) {
+                        if (i > 0) std::cout << ", ";
+                        std::cout << n.workspace_heads[i];
+                    }
+                    std::cout << ")";
+                }
+                if (n.has_state_meta) std::cout << " [state]";
+                std::cout << "\n";
+            }
         }
         return 0;
     }

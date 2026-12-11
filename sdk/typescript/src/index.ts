@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
+export * from "./browser.js";
+
 const execFileAsync = promisify(execFile);
 
 export type Id = string;

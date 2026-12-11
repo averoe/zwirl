@@ -252,6 +252,7 @@ core::Result<SyncResult> SyncEngine::sync_workspace(
             ch.id,
             std::move(authors),
             core::SnapshotKind::Merge,
+            std::nullopt,
         };
         auto ins_snap = agent.db().insert_snapshot(merge_snap);
         if (!ins_snap) return ins_snap.error();
@@ -461,6 +462,7 @@ core::Result<SyncResult> SyncEngine::pull(
         ch.id,
         std::move(authors),
         core::SnapshotKind::Merge,
+        std::nullopt,
     };
     auto ins = agent.db().insert_snapshot(pull_snap);
     if (!ins) return ins.error();
@@ -587,6 +589,7 @@ core::Result<LandResult> SyncEngine::land(agent::WorkspaceAgent& agent,
                 ch.id,
                 std::move(authors),
                 core::SnapshotKind::Landing,
+                std::nullopt,
             };
             (void)agent.db().insert_snapshot(candidate_snap);
         }

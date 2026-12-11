@@ -91,7 +91,11 @@ core::Result<HttpSyncHub::HttpResponse> HttpSyncHub::request(
 
     std::size_t sent = 0;
     while (sent < req.size()) {
+#ifdef _WIN32
         const int n = ::send(sock, req.data() + sent, static_cast<int>(req.size() - sent), 0);
+#else
+        const ssize_t n = ::send(sock, req.data() + sent, req.size() - sent, 0);
+#endif
         if (n <= 0) {
             close_sock(sock);
             return core::make_error(core::ErrorCode::IoError, "Socket send failed");
@@ -102,7 +106,11 @@ core::Result<HttpSyncHub::HttpResponse> HttpSyncHub::request(
     std::string raw;
     char buf[8192];
     while (true) {
+#ifdef _WIN32
         const int n = ::recv(sock, buf, sizeof(buf), 0);
+#else
+        const ssize_t n = ::recv(sock, buf, sizeof(buf), 0);
+#endif
         if (n <= 0) break;
         raw.append(buf, static_cast<std::size_t>(n));
     }

@@ -63,6 +63,22 @@ struct EnvSuggestion {
     std::string install_command;
 };
 
+struct LoadedState {
+    core::SnapshotRecord snapshot;
+    std::optional<core::StateMetadata> state_metadata;
+    bool env_recreated{false};
+};
+
+struct GraphNode {
+    core::Blake3Hash snapshot_id;
+    std::vector<core::Blake3Hash> parents;
+    core::UuidV7 change_id;
+    core::SnapshotKind kind{core::SnapshotKind::Checkpoint};
+    std::vector<std::string> authors;
+    std::vector<std::string> workspace_heads;
+    bool has_state_meta{false};
+};
+
 /// Manages local capture, object storage, and journal commits for a Zwirl project.
 /// Enforces strict durability: objects are flushed and renamed before SQLite COMMIT,
 /// and commits are grouped on a 20 ms window.
@@ -97,9 +113,16 @@ public:
 
     /// Stage 2: Snapshots, workspaces, history, restore, undo.
     [[nodiscard]] core::Result<core::SnapshotRecord> create_checkpoint();
-    [[nodiscard]] core::Result<core::SnapshotRecord> save(std::string message);
+    [[nodiscard]] core::Result<core::SnapshotRecord> save(
+        std::string message,
+        std::optional<core::ExecutionState> execution = std::nullopt);
+    [[nodiscard]] core::Result<LoadedState> load_state(
+        const core::Blake3Hash& snapshot_id, bool recreate_env = false);
     [[nodiscard]] core::Result<core::WorkspaceRecord> start_workspace(
         std::string name, std::string owner = "local");
+    [[nodiscard]] core::Result<core::WorkspaceRecord> fork_workspace_from_snapshot(
+        const core::Blake3Hash& snapshot_id, std::string name, std::string owner = "local");
+    [[nodiscard]] core::Result<std::vector<GraphNode>> snapshot_graph();
     [[nodiscard]] core::Result<core::WorkspaceRecord> switch_workspace(std::string_view name);
     [[nodiscard]] core::Result<std::vector<core::WorkspaceRecord>> list_workspaces();
     [[nodiscard]] core::Result<std::vector<LogEntry>> log(std::size_t limit = 20);

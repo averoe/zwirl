@@ -75,6 +75,7 @@ public:
     [[nodiscard]] core::Result<void> insert_snapshot(const core::SnapshotRecord& snap);
     [[nodiscard]] core::Result<std::optional<core::SnapshotRecord>> get_snapshot(
         const core::Blake3Hash& id);
+    [[nodiscard]] core::Result<std::vector<core::SnapshotRecord>> list_all_snapshots();
 
     /// Conflict persistence.
     struct ConflictRecord {
