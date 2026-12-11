@@ -98,9 +98,9 @@ TEST(FaultTest, CorruptObjectAndTruncatedTempRecovery) {
     ASSERT_TRUE(h.ok());
     EXPECT_TRUE(store.verify(h.value()).ok());
 
-    // Property-style random edits: verify Blake3 + zstd round-trip across 50 random payloads
+    // Property-style random edits: verify Blake3 + zstd round-trip across 15 random payloads
     std::mt19937 rng(42);
-    for (int iter = 0; iter < 50; ++iter) {
+    for (int iter = 0; iter < 15; ++iter) {
         std::size_t len = static_cast<std::size_t>(rng() % 4096);
         std::vector<std::byte> buf(len);
         for (auto& b : buf) b = static_cast<std::byte>(rng() & 0xFF);

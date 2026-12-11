@@ -19,6 +19,7 @@
 #include <windows.h>
 #else
 #include <cstdio>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -105,6 +106,12 @@ struct IpcServer::Impl {
             ready->set_value();
         }
         while (running.load(std::memory_order_acquire)) {
+            pollfd pfd{};
+            pfd.fd = listen_fd;
+            pfd.events = POLLIN;
+            const int prc = ::poll(&pfd, 1, 50);
+            if (prc <= 0) continue;
+
             const int client_fd = ::accept(listen_fd, nullptr, nullptr);
             if (client_fd < 0) {
                 if (!running.load(std::memory_order_acquire)) break;

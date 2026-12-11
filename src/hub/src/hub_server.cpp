@@ -25,6 +25,7 @@ constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 using SocketHandle = int;
@@ -382,6 +383,18 @@ struct HubServer::Impl {
     }
 
     void handle_client(SocketHandle client) {
+        // Set socket receive timeout to prevent hanging
+#ifdef _WIN32
+        DWORD timeout = 5000;  // 5 seconds
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
+                   reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+#else
+        timeval timeout{};
+        timeout.tv_sec = 5;
+        timeout.tv_usec = 0;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
+
         std::string raw;
         char buf[8192];
         std::size_t header_end = std::string::npos;
@@ -475,6 +488,25 @@ struct HubServer::Impl {
 
     void serve_loop() {
         while (running.load(std::memory_order_acquire)) {
+#ifdef _WIN32
+            // On Windows, use select with timeout to check for incoming connections
+            fd_set read_fds;
+            FD_ZERO(&read_fds);
+            FD_SET(listen_sock, &read_fds);
+            
+            timeval tv{};
+            tv.tv_sec = 0;
+            tv.tv_usec = 50000;  // 50ms timeout
+            
+            const int select_result = ::select(0, &read_fds, nullptr, nullptr, &tv);
+            if (select_result <= 0) continue;
+#else
+            pollfd pfd{};
+            pfd.fd = listen_sock;
+            pfd.events = POLLIN;
+            const int poll_result = ::poll(&pfd, 1, 50);
+            if (poll_result <= 0) continue;
+#endif
             SocketHandle client = ::accept(listen_sock, nullptr, nullptr);
             if (client == kInvalidSocket) {
                 if (!running.load(std::memory_order_acquire)) break;
