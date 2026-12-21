@@ -2,7 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "zwirl",
   "version-string": "0.1.0",
-  "description": "Local-first, offline-first version control and collaboration platform",
+  "description": "Local-first, offline-first ML experiment versioning, checkpointing, and reconstruction platform",
   "dependencies": [
     "blake3",
     "zstd",

@@ -2,8 +2,21 @@
 #include "zwirl/agent/workspace_agent.hpp"
 #include "zwirl/capture/hooks.hpp"
 #include "zwirl/core/snapshot.hpp"
-#include "zwirl/git/git_bridge.hpp"
-#include "zwirl/git/git_host.hpp"
+#include "zwirl/ml/alerts.hpp"
+#include "zwirl/ml/artifacts.hpp"
+#include "zwirl/ml/diagnostics.hpp"
+#include "zwirl/ml/distributed.hpp"
+#include "zwirl/ml/health_bundle.hpp"
+#include "zwirl/ml/importers.hpp"
+#include "zwirl/ml/job_queue.hpp"
+#include "zwirl/ml/telemetry.hpp"
+#include "zwirl/ml/tui.hpp"
+#include "zwirl/ml/reconstruct.hpp"
+#include "zwirl/ml/registry.hpp"
+#include "zwirl/ml/regression_gate.hpp"
+#include "zwirl/ml/results_table.hpp"
+#include "zwirl/ml/run_manager.hpp"
+#include "zwirl/ml/sweep.hpp"
 #include "zwirl/sync/http_hub.hpp"
 #include "zwirl/sync/hub.hpp"
 #include "zwirl/sync/sync_engine.hpp"
@@ -13,8 +26,11 @@
 #include <spdlog/spdlog.h>
 
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <csignal>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <set>
 #include <thread>
@@ -27,19 +43,63 @@ void signal_handler(int) {
     g_stop_requested.store(true, std::memory_order_release);
 }
 
-std::string_view diff_kind_str(zwirl::agent::DiffKind k) noexcept {
-    switch (k) {
-        case zwirl::agent::DiffKind::Added: return "added";
-        case zwirl::agent::DiffKind::Modified: return "modified";
-        case zwirl::agent::DiffKind::Deleted: return "deleted";
+std::string handle_ml_ipc(zwirl::agent::WorkspaceAgent& agent,
+                          zwirl::ml::RunManager& runs,
+                          std::string_view req_json) {
+    const auto req = nlohmann::json::parse(req_json, nullptr, false);
+    if (req.is_discarded() || !req.is_object()) {
+        return nlohmann::json{{"ok", false}, {"error", "invalid JSON"}}.dump();
     }
-    return "modified";
+
+    const std::string method = req.value("method", "");
+    if (method == "ml.log_metric") {
+        const std::string run_id = req.value("run_id", "");
+        const std::string name = req.value("name", "");
+        const std::int64_t step = req.value("step", std::int64_t{0});
+        const double value = req.value("value", 0.0);
+        const std::int64_t ts = req.value(
+            "timestamp_ms",
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        zwirl::ml::MetricPoint pt{step, ts, value};
+        auto res = runs.metrics().append(run_id, name, std::span{&pt, 1});
+        if (!res) return nlohmann::json{{"ok", false}, {"error", res.error().message}}.dump();
+        return nlohmann::json{{"ok", true}}.dump();
+    }
+
+    if (method == "ml.set_params") {
+        const std::string run_id = req.value("run_id", "");
+        const std::string params = req.contains("params") ? req["params"].dump() : "{}";
+        auto res = runs.set_run_params(run_id, params);
+        if (!res) return nlohmann::json{{"ok", false}, {"error", res.error().message}}.dump();
+        return nlohmann::json{{"ok", true}}.dump();
+    }
+
+    if (method == "ml.register_checkpoint") {
+        const std::string run_id = req.value("run_id", "");
+        const std::int64_t step = req.value("step", std::int64_t{0});
+        const std::string path = req.value("path", "");
+        const double metric = req.value("metric_value", 0.0);
+        auto res = runs.register_checkpoint(agent, run_id, step, path, metric);
+        if (!res) return nlohmann::json{{"ok", false}, {"error", res.error().message}}.dump();
+        return nlohmann::json{
+            {"ok", true},
+            {"result",
+             {{"id", res.value().id},
+              {"hash", res.value().hash.prefixed()},
+              {"step", res.value().step}}},
+        }
+            .dump();
+    }
+
+    return zwirl::agent::handle_agent_ipc_request(agent, req_json);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    CLI::App app{"Zwirl — local-first, offline-first version control"};
+    CLI::App app{"Zwirl ML — local-first ML experiment versioning, checkpointing, and reconstruction"};
 
     bool json_output = false;
     app.add_flag("--json", json_output, "Emit machine-readable JSON output");
@@ -47,28 +107,213 @@ int main(int argc, char** argv) {
     std::string path_arg = ".";
     app.add_option("-C,--path", path_arg, "Project root directory");
 
-    auto* init_cmd = app.add_subcommand("init", "Initialize a new Zwirl project");
+    std::string hub_dir_arg;
+    app.add_option("--hub", hub_dir_arg, "Optional hub directory or http://host:port");
+
+    std::string hub_token;
+    app.add_option("--token", hub_token, "Hub Bearer auth token");
+
+    // 1. Project & Agent lifecycle
+    auto* init_cmd = app.add_subcommand("init", "Initialize a Zwirl ML project in this directory");
     std::string owner = "local";
-    init_cmd->add_option("--owner", owner, "Workspace owner identifier");
+    init_cmd->add_option("--owner", owner, "Researcher/owner identifier");
 
-    auto* status_cmd = app.add_subcommand("status", "Show workspace status");
-    auto* watch_cmd = app.add_subcommand("watch", "Run the local capture agent for this project");
-    auto* doctor_cmd = app.add_subcommand("doctor", "Verify object hashes and database integrity");
+    auto* status_cmd = app.add_subcommand("status", "Show project, workspace, and recent run status");
+    auto* watch_cmd = app.add_subcommand("watch", "Run the Zwirl ML background agent & IPC server");
+    bool watch_tui = false;
+    int watch_sample_ms = 2000;
+    watch_cmd->add_flag("--tui", watch_tui, "Render live terminal dashboard while watching");
+    watch_cmd->add_option("--sample-ms", watch_sample_ms, "Telemetry sampling interval in ms")->default_val(2000);
 
-    auto* save_cmd = app.add_subcommand("save", "Save a named snapshot of the current change");
-    save_cmd->alias("commit");
+    auto* top_cmd = app.add_subcommand("top", "Live terminal dashboard (sparklines, GPU/queue, alerts)");
+    std::string top_run_id;
+    bool top_once = false;
+    bool top_ascii = false;
+    int top_refresh_ms = 1000;
+    top_cmd->add_option("--run", top_run_id, "Focus on a specific run ID");
+    top_cmd->add_flag("--once", top_once, "Render one frame and exit");
+    top_cmd->add_flag("--ascii", top_ascii, "Use ASCII-only sparklines");
+    top_cmd->add_option("--refresh", top_refresh_ms, "Refresh interval in ms")->default_val(1000);
+
+    auto* health_cmd = app.add_subcommand("health", "Check store, segment, and environment health");
+    health_cmd->alias("doctor");
+    bool health_fix = false;
+    bool health_full = false;
+    std::string health_report_out;
+    health_cmd->add_flag("--fix", health_fix, "Repair torn metric segments and clean temp files");
+    health_cmd->add_flag("--full", health_full, "Verify all object store hashes");
+    health_cmd->add_option("--report", health_report_out, "Write redacted support bundle JSON to path");
+
+    auto* import_cmd = app.add_subcommand("import", "Idempotently import runs from MLflow, DVC, TensorBoard, W&B, or CSV");
+    std::string imp_source = "mlflow";
+    std::string imp_path;
+    bool imp_dry_run = false;
+    import_cmd->add_option("--from", imp_source, "mlflow | dvc | tensorboard | wandb | csv")->required();
+    import_cmd->add_option("source_path", imp_path, "Path to source directory or file")->required();
+    import_cmd->add_flag("--dry-run", imp_dry_run, "Preview import counts without writing");
+
+    // 2. ML Runs, Tracking, Comparison, Reconstruction, Regression Gate
+    auto* run_cmd = app.add_subcommand("run", "Execute and record an ML training/eval command");
+    std::string run_exp = "default";
+    std::string run_name;
+    std::vector<std::string> run_args;
+    run_cmd->add_option("--exp", run_exp, "Experiment name")->default_val("default");
+    run_cmd->add_option("--name", run_name, "Optional run name");
+    run_cmd->add_option("command", run_args, "Command and arguments to run")->required();
+
+    auto* runs_cmd = app.add_subcommand("runs", "List recorded ML runs");
+    runs_cmd->alias("table");
+    std::string runs_exp;
+    std::size_t runs_limit = 50;
+    runs_cmd->add_option("--exp", runs_exp, "Filter by experiment");
+    runs_cmd->add_option("-n,--limit", runs_limit, "Max runs to display")->default_val(50);
+
+    auto* show_cmd = app.add_subcommand("show", "Inspect a run's metrics, checkpoints, and diagnostics");
+    std::string show_run_id;
+    show_cmd->add_option("run_id", show_run_id, "Run ID")->required();
+
+    auto* compare_cmd = app.add_subcommand("compare", "Compare two ML runs (code, params, metrics)");
+    std::string cmp_a;
+    std::string cmp_b;
+    compare_cmd->add_option("run_a", cmp_a, "First run ID")->required();
+    compare_cmd->add_option("run_b", cmp_b, "Second run ID")->required();
+
+    auto* reconstruct_cmd =
+        app.add_subcommand("reconstruct", "Inspect or rebuild a saved state or run");
+    std::string rec_target;
+    bool rec_view = true;
+    bool rec_resume = false;
+    reconstruct_cmd->add_option("state", rec_target, "Run ID or snapshot hash")->required();
+    reconstruct_cmd->add_flag("--view", rec_view, "Inspect state without executing code");
+    reconstruct_cmd->add_flag("--resume", rec_resume, "Restore code and environment to resume");
+
+    auto* gate_cmd = app.add_subcommand("gate", "CI regression gate comparing candidate vs baseline");
+    std::string gate_metric;
+    std::string gate_baseline;
+    std::string gate_candidate;
+    double gate_tol = 0.0;
+    std::string gate_dir = "max";
+    std::string gate_format = "text";
+    std::string gate_seed_group;
+    std::size_t gate_min_seeds = 1;
+    gate_cmd->add_option("--metric", gate_metric, "Metric series name")->required();
+    gate_cmd->add_option("--baseline", gate_baseline, "Baseline run ID or model@stage")->required();
+    gate_cmd->add_option("--candidate", gate_candidate, "Candidate run ID (default: latest)");
+    gate_cmd->add_option("--tolerance", gate_tol, "Allowed degradation tolerance")->default_val(0.0);
+    gate_cmd->add_option("--direction", gate_dir, "min | max")->default_val("max");
+    gate_cmd->add_option("--format", gate_format, "text | json | md | junit")->default_val("text");
+    gate_cmd->add_option("--seed-group", gate_seed_group, "Param key for seed-aware grouping");
+    gate_cmd->add_option("--min-seeds", gate_min_seeds, "Minimum seeds required")->default_val(1);
+
+    // 2b. Results Table, Reports & Job Queue (Stages 7-10)
+    auto* report_cmd = app.add_subcommand("report", "Export self-contained HTML/CSV/Markdown/LaTeX report");
+    std::string report_format = "html";
+    std::string report_out;
+    std::string report_query;
+    std::string report_sort;
+    report_cmd->add_option("--format", report_format, "html | csv | md | latex")->default_val("html");
+    report_cmd->add_option("-o,--output", report_out, "Output file path");
+    report_cmd->add_option("--query", report_query, "Filter query (e.g. status=finished)");
+    report_cmd->add_option("--sort", report_sort, "Sort column");
+
+    auto* table_set_cmd = app.add_subcommand("table-set", "Set a manual/note cell on a run");
+    std::string tset_run, tset_col, tset_val, tset_note;
+    table_set_cmd->add_option("run_id", tset_run, "Run ID")->required();
+    table_set_cmd->add_option("column", tset_col, "Column name")->required();
+    table_set_cmd->add_option("value", tset_val, "Value")->required();
+    table_set_cmd->add_option("--note", tset_note, "Optional edit note");
+
+    auto* table_import_cmd = app.add_subcommand("table-import", "Import CSV notes/tags by run_id");
+    std::string timport_file;
+    table_import_cmd->add_option("file", timport_file, "CSV file path")->required();
+
+    auto* submit_cmd = app.add_subcommand("submit", "Submit a training job to the local GPU/resource queue");
+    std::string sub_cmd_str, sub_name, sub_after;
+    int sub_prio = 0;
+    std::uint32_t sub_gpus = 1, sub_cpus = 1, sub_retries = 3;
+    std::uint64_t sub_mem = 1024, sub_every = 0;
+    submit_cmd->add_option("command", sub_cmd_str, "Command to execute")->required();
+    submit_cmd->add_option("--name", sub_name, "Optional job name");
+    submit_cmd->add_option("--priority", sub_prio, "Job priority (higher runs first)")->default_val(0);
+    submit_cmd->add_option("--gpus", sub_gpus, "GPUs required")->default_val(1);
+    submit_cmd->add_option("--cpus", sub_cpus, "CPUs required")->default_val(1);
+    submit_cmd->add_option("--mem", sub_mem, "Memory MB required")->default_val(1024);
+    submit_cmd->add_option("--after", sub_after, "Dependency job_id");
+    submit_cmd->add_option("--every", sub_every, "Recurring interval in seconds")->default_val(0);
+    submit_cmd->add_option("--retries", sub_retries, "Max retries on preemption/OOM")->default_val(3);
+
+    auto* queue_cmd = app.add_subcommand("queue", "List or run jobs in the local resource queue");
+    bool queue_run_next = false;
+    queue_cmd->add_flag("--run-next", queue_run_next, "Execute the next eligible queued job");
+
+    auto* cancel_cmd = app.add_subcommand("cancel", "Cancel a queued or running job");
+    std::string cancel_job_id;
+    cancel_cmd->add_option("job_id", cancel_job_id, "Job ID")->required();
+
+    // 2c. Diagnostics, Alerts, Model Registry & Sweeps (Stages 12-16)
+    auto* diagnose_cmd = app.add_subcommand("diagnose", "Run configurable diagnostics on a run");
+    std::string diag_run_id;
+    double diag_div = 5.0;
+    diagnose_cmd->add_option("run_id", diag_run_id, "Run ID")->required();
+    diagnose_cmd->add_option("--divergence", diag_div, "Loss divergence factor")->default_val(5.0);
+
+    auto* alert_add_cmd = app.add_subcommand("alert-add", "Add an alert rule");
+    std::string al_name, al_cond, al_sink = "webhook", al_target, al_secret_env;
+    alert_add_cmd->add_option("--name", al_name, "Rule name")->required();
+    alert_add_cmd->add_option("--condition", al_cond, "Condition e.g. 'loss > 5.0'")->required();
+    alert_add_cmd->add_option("--sink", al_sink, "webhook|slack|discord|teams|smtp|desktop|command")->default_val("webhook");
+    alert_add_cmd->add_option("--target", al_target, "Target ref or env var")->required();
+    alert_add_cmd->add_option("--secret-env", al_secret_env, "Env var holding signing secret");
+
+    auto* alert_list_cmd = app.add_subcommand("alert-list", "List alert rules and queued events");
+
+    auto* model_reg_cmd = app.add_subcommand("model-register", "Register an immutable model version");
+    std::string mr_name, mr_run, mr_art, mr_hash = "b3:00", mr_actor = "user", mr_card;
+    model_reg_cmd->add_option("name", mr_name, "Model name")->required();
+    model_reg_cmd->add_option("--run", mr_run, "Run ID")->required();
+    model_reg_cmd->add_option("--artifact", mr_art, "Artifact ref")->required();
+    model_reg_cmd->add_option("--hash", mr_hash, "Content hash")->default_val("b3:00");
+    model_reg_cmd->add_option("--actor", mr_actor, "Actor")->default_val("user");
+    model_reg_cmd->add_option("--card", mr_card, "Model card markdown");
+
+    auto* model_fetch_cmd = app.add_subcommand("model-fetch", "Resolve and fetch a model version/stage/alias");
+    std::string mf_ref;
+    model_fetch_cmd->add_option("ref", mf_ref, "Model ref (e.g. clf@production or clf:v1)")->required();
+
+    auto* model_promote_cmd = app.add_subcommand("model-promote", "Request promotion of a model version");
+    std::string mp_name, mp_stage = "staging", mp_actor = "alice", mp_reason;
+    std::uint32_t mp_ver = 1;
+    model_promote_cmd->add_option("name", mp_name, "Model name")->required();
+    model_promote_cmd->add_option("--version", mp_ver, "Version number")->required();
+    model_promote_cmd->add_option("--stage", mp_stage, "staging | production | archived")->default_val("staging");
+    model_promote_cmd->add_option("--actor", mp_actor, "Requester")->default_val("alice");
+    model_promote_cmd->add_option("--reason", mp_reason, "Reason");
+
+    auto* model_approve_cmd = app.add_subcommand("model-approve", "Approve a pending promotion request");
+    std::string ma_req, ma_actor = "bob", ma_role = "maintainer";
+    model_approve_cmd->add_option("request_id", ma_req, "Request ID")->required();
+    model_approve_cmd->add_option("--actor", ma_actor, "Approver")->default_val("bob");
+    model_approve_cmd->add_option("--role", ma_role, "Approver role")->default_val("maintainer");
+
+    auto* sweep_create_cmd = app.add_subcommand("sweep-create", "Create or resume a hyperparameter sweep");
+    std::string sw_id, sw_metric = "val_loss", sw_dir = "min", sw_space_json = "[]";
+    std::uint32_t sw_max = 10;
+    sweep_create_cmd->add_option("sweep_id", sw_id, "Sweep ID")->required();
+    sweep_create_cmd->add_option("--metric", sw_metric, "Objective metric")->default_val("val_loss");
+    sweep_create_cmd->add_option("--direction", sw_dir, "min | max")->default_val("min");
+    sweep_create_cmd->add_option("--max-trials", sw_max, "Max trials")->default_val(10);
+    sweep_create_cmd->add_option("--space", sw_space_json, "JSON array of param specs")->default_val("[]");
+
+    auto* sweep_next_cmd = app.add_subcommand("sweep-next", "Allocate next trial parameters from a sweep");
+    std::string swn_id;
+    sweep_next_cmd->add_option("sweep_id", swn_id, "Sweep ID")->required();
+
+    // 3. Save/Load/Checkpoint State & DAG Workspaces
+    auto* save_cmd = app.add_subcommand("save", "Save a named state (code, dependencies, exec)");
     std::string save_msg;
     std::string save_exec_cmd;
-    save_cmd->add_option("message", save_msg, "Change message")->required();
-    save_cmd->add_option("--exec", save_exec_cmd, "Optional command to run and record execution state");
-
-    auto* start_cmd = app.add_subcommand("start", "Create and switch to a new workspace");
-    std::string start_name;
-    std::string start_from_snap;
-    std::string start_owner = "local";
-    start_cmd->add_option("name", start_name, "Workspace name")->required();
-    start_cmd->add_option("--from", start_from_snap, "Fork from specific snapshot hash");
-    start_cmd->add_option("--owner", start_owner, "Workspace owner")->default_val("local");
+    save_cmd->add_option("message", save_msg, "State description")->required();
+    save_cmd->add_option("--exec", save_exec_cmd, "Optional command to run and record");
 
     auto* load_cmd = app.add_subcommand("load", "Load a saved state (code, execution, dependencies)");
     std::string load_snap;
@@ -76,148 +321,26 @@ int main(int argc, char** argv) {
     load_cmd->add_option("snapshot", load_snap, "Snapshot hash")->required();
     load_cmd->add_flag("--recreate-env", load_recreate_env, "Recreate dependency environment");
 
-    auto* graph_cmd = app.add_subcommand("graph", "Display the snapshot DAG tree across workspaces");
+    auto* start_cmd = app.add_subcommand("start", "Fork a new experiment workspace");
+    std::string start_name;
+    std::string start_from;
+    std::string start_owner = "local";
+    start_cmd->add_option("name", start_name, "Workspace name")->required();
+    start_cmd->add_option("--from", start_from, "Fork from specific snapshot hash");
+    start_cmd->add_option("--owner", start_owner, "Owner identifier")->default_val("local");
 
-    auto* switch_cmd = app.add_subcommand("switch", "Switch to an existing workspace");
+    auto* switch_cmd = app.add_subcommand("switch", "Switch active experiment workspace");
     std::string switch_name;
     switch_cmd->add_option("name", switch_name, "Workspace name")->required();
 
-    auto* workspaces_cmd = app.add_subcommand("workspaces", "List all workspaces");
-    workspaces_cmd->alias("branches");
+    auto* graph_cmd = app.add_subcommand("graph", "Display the snapshot DAG across workspaces");
 
-    auto* log_cmd = app.add_subcommand("log", "Show snapshot history");
-    std::size_t log_limit = 20;
-    log_cmd->add_option("-n,--limit", log_limit, "Maximum snapshots to show");
-
-    auto* diff_cmd = app.add_subcommand("diff", "Show changes between snapshots or working tree");
-    std::string diff_from;
-    std::string diff_to;
-    diff_cmd->add_option("--from", diff_from, "Base snapshot hash");
-    diff_cmd->add_option("--to", diff_to, "Target snapshot hash");
-
-    auto* restore_cmd = app.add_subcommand("restore", "Restore a snapshot (or single path)");
-    std::string restore_snap;
-    std::string restore_path;
-    restore_cmd->add_option("snapshot", restore_snap, "Snapshot hash")->required();
-    restore_cmd->add_option("file", restore_path, "Optional file path");
-
-    auto* undo_cmd = app.add_subcommand("undo", "Undo the last snapshot operation");
-
-    std::string hub_dir_arg;
-    app.add_option("--hub", hub_dir_arg, "Local hub directory path");
-
-    auto* share_cmd = app.add_subcommand("share", "Sync local workspace to hub");
-    auto* fetch_cmd = app.add_subcommand("fetch", "Fetch a remote workspace head without modifying files");
-    std::string fetch_ws_id;
-    fetch_cmd->add_option("workspace_id", fetch_ws_id, "Remote workspace UUID")->required();
-
-    auto* review_cmd = app.add_subcommand("review", "Review a fetched snapshot");
-    std::string review_snap_id;
-    review_cmd->add_option("snapshot", review_snap_id, "Snapshot hash")->required();
-
-    auto* pull_cmd = app.add_subcommand("pull", "Pull from Git remote or a fetched Hub snapshot");
-    std::string pull_snap_id;
-    std::string pull_base_id;
-    std::vector<std::string> pull_paths;
-    std::string pull_remote_arg;
-    std::string pull_branch_arg;
-    pull_cmd->add_option("snapshot", pull_snap_id, "Optional remote snapshot hash");
-    pull_cmd->add_option("--base", pull_base_id, "Common base snapshot hash");
-    pull_cmd->add_option("--path", pull_paths, "Optional selected file paths");
-    pull_cmd->add_option("--remote", pull_remote_arg, "Git remote URL override");
-    pull_cmd->add_option("--branch", pull_branch_arg, "Git remote branch override");
-
-    auto* remote_cmd = app.add_subcommand("remote", "Set or show the remote Git URL");
-    std::string remote_url_arg;
-    std::string remote_branch_arg = "main";
-    remote_cmd->add_option("url", remote_url_arg, "Remote repository URL (GitHub/GitLab/Codeberg)");
-    remote_cmd->add_option("--branch", remote_branch_arg, "Remote branch")->default_val("main");
-
-    auto* push_cmd = app.add_subcommand("push", "Push current snapshot to GitHub/GitLab/Codeberg");
-    std::string push_remote_arg;
-    std::string push_branch_arg;
-    push_cmd->add_option("remote", push_remote_arg, "Optional remote URL override");
-    push_cmd->add_option("--branch", push_branch_arg, "Optional remote branch override");
-
-    auto* conflicts_cmd = app.add_subcommand("conflicts", "List open conflicts");
-    auto* resolve_cmd = app.add_subcommand("resolve", "Resolve an open conflict");
-    std::string resolve_id;
-    std::string resolve_choice;
-    resolve_cmd->add_option("conflict_id", resolve_id, "Conflict UUID")->required();
-    resolve_cmd->add_option("choice", resolve_choice, "ours | theirs | base | current")->required();
-
-    auto* land_cmd = app.add_subcommand("land", "Land workspace onto protected shared line");
-    bool land_confirm_interference = false;
-    std::string land_check_cmd;
-    land_cmd->add_flag("--confirm-interference", land_confirm_interference,
-                       "Confirm interference warnings");
-    land_cmd->add_option("--check", land_check_cmd, "Build/test gate command");
-
-    auto* annotate_cmd = app.add_subcommand("annotate", "Show line-by-line change and author");
-    std::string annotate_path;
-    annotate_cmd->add_option("file", annotate_path, "File path")->required();
-
-    auto* tag_cmd = app.add_subcommand("tag", "Create or list immutable snapshot tags");
-    std::string tag_name;
-    tag_cmd->add_option("name", tag_name, "Tag name (omit to list tags)");
-
-    auto* env_cmd = app.add_subcommand("env", "Detect project dependency environments");
-
-    auto* gc_cmd = app.add_subcommand("gc", "Garbage collect unreachable objects");
-
-    auto* bisect_cmd = app.add_subcommand("bisect", "Binary search snapshots for a regression");
-    std::string bisect_good;
-    std::string bisect_bad;
-    std::string bisect_cmd_str;
-    bisect_cmd->add_option("--good", bisect_good, "Known good snapshot hash")->required();
-    bisect_cmd->add_option("--bad", bisect_bad, "Known bad snapshot hash")->required();
-    bisect_cmd->add_option("--run", bisect_cmd_str, "Test command (0 = good, non-zero = bad)")->required();
-
-    auto* connect_cmd = app.add_subcommand("connect", "Export, import, push, or pull via Git host");
-    std::string connect_dir;
-    std::string connect_mode = "export";
-    std::string connect_remote;
-    std::string connect_branch = "main";
-    std::string connect_provider;
-    connect_cmd->add_option("git_dir", connect_dir, "Git mirror repository path")->required();
-    connect_cmd->add_option("--mode", connect_mode, "export | import | push | pull")
-        ->default_val("export");
-    connect_cmd->add_option("--remote", connect_remote, "Remote URL (GitHub/GitLab/Codeberg)");
-    connect_cmd->add_option("--branch", connect_branch, "Remote branch")->default_val("main");
-    connect_cmd->add_option("--provider", connect_provider, "github | gitlab | codeberg");
-
-    auto* clone_cmd = app.add_subcommand("clone", "Clone a Git repository or Zwirl workspace");
-    std::string clone_target;
-    std::string clone_branch = "main";
-    clone_cmd->add_option("target", clone_target, "Git URL (GitHub/GitLab/Codeberg) or workspace UUID")
-        ->required();
-    clone_cmd->add_option("--branch", clone_branch, "Branch to clone")->default_val("main");
-
-    std::string hub_token;
-    app.add_option("--token", hub_token, "Hub Bearer auth token");
+    auto* share_cmd = app.add_subcommand("share", "Sync local state and runs to an optional hub");
 
     app.require_subcommand(1);
     CLI11_PARSE(app, argc, argv);
 
     const std::filesystem::path root = std::filesystem::absolute(path_arg);
-
-    auto open_hub = [&]() -> std::unique_ptr<zwirl::sync::SyncHub> {
-        if (hub_dir_arg.starts_with("http://")) {
-            std::string rest = hub_dir_arg.substr(7);
-            const auto colon = rest.find(':');
-            std::string host = (colon == std::string::npos) ? rest : rest.substr(0, colon);
-            std::uint16_t port =
-                (colon == std::string::npos)
-                    ? std::uint16_t{7432}
-                    : static_cast<std::uint16_t>(std::stoul(rest.substr(colon + 1)));
-            return std::make_unique<zwirl::sync::HttpSyncHub>(std::move(host), port, hub_token);
-        }
-        const std::filesystem::path hpath =
-            hub_dir_arg.empty() ? (root / ".zwirl" / "hub") : std::filesystem::absolute(hub_dir_arg);
-        auto hub = std::make_unique<zwirl::sync::LocalHub>(hpath);
-        (void)hub->init();
-        return hub;
-    };
 
     if (*init_cmd) {
         zwirl::agent::WorkspaceAgent agent(root);
@@ -227,71 +350,21 @@ int main(int argc, char** argv) {
             return 1;
         }
         auto scan_res = agent.scan_and_commit();
+        zwirl::ml::RunManager runs(root);
+        (void)runs.open();
+
         const auto& cfg = res.value();
         if (json_output) {
             std::cout << nlohmann::json{
                 {"project_id", cfg.project_id.to_string()},
                 {"workspace_id", cfg.active_workspace_id.to_string()},
-                {"device_id", cfg.device_id},
                 {"initial_files", scan_res ? scan_res.value() : 0},
             }
                              .dump(2)
                       << "\n";
         } else {
-            std::cout << "Initialized Zwirl project " << cfg.project_id.to_string()
-                      << " (workspace " << cfg.active_workspace_id.to_string() << ")\n";
+            std::cout << "Initialized Zwirl ML project " << cfg.project_id.to_string() << "\n";
         }
-        return 0;
-    }
-
-    if (*clone_cmd) {
-        auto wid = zwirl::core::UuidV7::parse(clone_target);
-        if (!wid.ok()) {
-            // Treat as Git URL (GitHub / GitLab / Codeberg / local git repo)
-            zwirl::agent::WorkspaceAgent agent(root);
-            auto init_r = agent.init(owner);
-            if (!init_r) {
-                std::cerr << "Error: " << init_r.error().message << "\n";
-                return 1;
-            }
-            (void)agent.set_remote(clone_target, clone_branch);
-            zwirl::git::GitRemoteConfig rcfg;
-            rcfg.remote_url = clone_target;
-            rcfg.branch = clone_branch;
-            rcfg.token = hub_token;
-            rcfg.provider = zwirl::git::GitHostAdapter::detect_provider(clone_target);
-            const auto mirror_dir = root / ".zwirl" / "git-mirror";
-            auto imp_r = zwirl::git::GitHostAdapter::fetch_and_import(agent, mirror_dir, rcfg);
-            if (!imp_r) {
-                std::cerr << "Error: " << imp_r.error().message << "\n";
-                return 1;
-            }
-            std::cout << "Cloned " << clone_target << " into " << root.string() << "\n";
-            return 0;
-        }
-        zwirl::agent::WorkspaceAgent agent(root);
-        auto init_r = agent.init(owner);
-        if (!init_r) {
-            std::cerr << "Error: " << init_r.error().message << "\n";
-            return 1;
-        }
-        auto base_r = agent.save("clone base");
-        if (!base_r) {
-            std::cerr << "Error: " << base_r.error().message << "\n";
-            return 1;
-        }
-        auto hub = open_hub();
-        auto fetched = zwirl::sync::SyncEngine::fetch(agent, *hub, wid.value());
-        if (!fetched) {
-            std::cerr << "Error: " << fetched.error().message << "\n";
-            return 1;
-        }
-        auto pulled = zwirl::sync::SyncEngine::pull(agent, *hub, fetched.value().id, base_r.value().id);
-        if (!pulled || !pulled.value().synced) {
-            std::cerr << "Error: clone pull failed\n";
-            return 1;
-        }
-        std::cout << "Cloned workspace " << clone_target << "\n";
         return 0;
     }
 
@@ -302,8 +375,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    zwirl::ml::RunManager runs(root);
+    auto ml_open = runs.open();
+    if (!ml_open) {
+        std::cerr << "Error: " << ml_open.error().message << "\n";
+        return 1;
+    }
+
     if (*status_cmd) {
         auto st_res = agent.status();
+        auto recent_runs = runs.list_runs("", 5);
         if (!st_res) {
             std::cerr << "Error: " << st_res.error().message << "\n";
             return 1;
@@ -312,71 +393,396 @@ int main(int argc, char** argv) {
         if (json_output) {
             std::cout << nlohmann::json{
                 {"project_id", st.config.project_id.to_string()},
-                {"workspace_id", st.config.active_workspace_id.to_string()},
-                {"workspace_name", st.workspace_name},
-                {"local_head", st.local_head ? st.local_head->prefixed() : ""},
-                {"device_id", st.config.device_id},
+                {"workspace", st.workspace_name},
                 {"tracked_files", st.tracked_files},
-                {"last_seq", st.last_seq},
+                {"recent_runs", recent_runs ? recent_runs.value().size() : 0},
             }
                              .dump(2)
                       << "\n";
         } else {
             std::cout << "Project:       " << st.config.project_id.to_string() << "\n"
-                      << "Workspace:     " << st.workspace_name << " ("
-                      << st.config.active_workspace_id.to_string() << ")\n"
-                      << "Head:          " << (st.local_head ? st.local_head->prefixed() : "(none)")
-                      << "\n"
+                      << "Workspace:     " << st.workspace_name << "\n"
                       << "Tracked files: " << st.tracked_files << "\n"
-                      << "Journal seq:   " << st.last_seq << "\n";
+                      << "Recent runs:   " << (recent_runs ? recent_runs.value().size() : 0) << "\n";
         }
         return 0;
     }
 
-    if (*save_cmd) {
-        zwirl::capture::HookRunner hooks(root / ".zwirl");
-        auto h_res = hooks.run("pre_save", root);
-        if (!h_res) {
-            std::cerr << "Error: " << h_res.error().message << "\n";
+    if (*watch_cmd) {
+        (void)agent.scan_and_commit();
+        std::signal(SIGINT, signal_handler);
+        std::signal(SIGTERM, signal_handler);
+
+        zwirl::agent::IpcServer ipc(
+            zwirl::agent::default_ipc_endpoint(root),
+            [&agent, &runs](std::string_view req) { return handle_ml_ipc(agent, runs, req); });
+        (void)ipc.start();
+        auto start_res = agent.start_watching(nullptr);
+        if (!start_res) {
+            std::cerr << "Error: " << start_res.error().message << "\n";
             return 1;
         }
+
+        zwirl::ml::HardwareTelemetrySampler sampler;
+        std::thread telemetry_thread([&]() {
+            std::int64_t step = 0;
+            while (!g_stop_requested.load(std::memory_order_acquire)) {
+                auto sample = sampler.sample_once();
+                auto recent = runs.list_runs("", 1);
+                if (recent && !recent.value().empty() &&
+                    recent.value().front().status == zwirl::ml::RunStatus::Open) {
+                    (void)sampler.record_and_analyze(
+                        runs.metrics(), recent.value().front().run_id, step++, sample);
+                }
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(std::max(250, watch_sample_ms)));
+            }
+        });
+
+        if (watch_tui) {
+            zwirl::ml::TuiOptions opts;
+            opts.refresh_ms = std::max(250, watch_sample_ms);
+            zwirl::ml::TerminalDashboard::run_loop(
+                runs, root / ".zwirl", sampler, opts, g_stop_requested);
+        } else {
+            while (!g_stop_requested.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{100});
+            }
+        }
+        g_stop_requested.store(true, std::memory_order_release);
+        if (telemetry_thread.joinable()) telemetry_thread.join();
+        agent.stop_watching();
+        ipc.stop();
+        return 0;
+    }
+
+    if (*top_cmd) {
+        std::signal(SIGINT, signal_handler);
+        std::signal(SIGTERM, signal_handler);
+        zwirl::ml::HardwareTelemetrySampler sampler;
+        zwirl::ml::TuiOptions opts;
+        opts.focus_run_id = top_run_id;
+        opts.once = top_once;
+        opts.ascii_only = top_ascii;
+        opts.refresh_ms = top_refresh_ms;
+        zwirl::ml::TerminalDashboard::run_loop(
+            runs, root / ".zwirl", sampler, opts, g_stop_requested);
+        return 0;
+    }
+
+    if (*health_cmd) {
+        auto rep = zwirl::ml::HealthChecker::run_deep_check(
+            agent, runs, root, health_full, health_fix);
+        if (!rep) {
+            std::cerr << "Error: " << rep.error().message << "\n";
+            return 1;
+        }
+        const auto& r = rep.value();
+        if (!health_report_out.empty()) {
+            auto bres = zwirl::ml::HealthChecker::write_support_bundle(r, root, health_report_out);
+            if (!bres) {
+                std::cerr << "Error: " << bres.error().message << "\n";
+                return 1;
+            }
+            if (!json_output) {
+                std::cout << "Wrote redacted support bundle to " << health_report_out << "\n";
+            }
+        }
+        if (json_output) {
+            std::cout << nlohmann::json{
+                {"healthy", r.healthy},
+                {"checks", r.checks},
+                {"warnings", r.warnings},
+                {"repaired_segments", r.repaired_segments},
+                {"removed_tmp_files", r.removed_tmp_files},
+                {"marked_lost_runs", r.marked_lost_runs},
+                {"verified_objects", r.verified_objects},
+                {"corrupt_objects", r.corrupt_objects},
+            }
+                             .dump(2)
+                      << "\n";
+        } else {
+            for (const auto& c : r.checks) std::cout << "[ok] " << c << "\n";
+            for (const auto& w : r.warnings) std::cout << "[warn] " << w << "\n";
+            if (health_fix) {
+                std::cout << "Repaired segments: " << r.repaired_segments
+                          << ", removed temp files: " << r.removed_tmp_files
+                          << ", marked lost runs: " << r.marked_lost_runs << "\n";
+            }
+        }
+        return r.healthy ? 0 : 1;
+    }
+
+    if (*import_cmd) {
+        zwirl::ml::ImporterEngine imp;
+        if (auto r = imp.open(root / ".zwirl"); !r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
+        }
+        auto rep = imp.import_from(agent, runs, zwirl::ml::import_source_from_string(imp_source),
+                                   imp_path, imp_dry_run);
+        if (!rep) {
+            std::cerr << "Error: " << rep.error().message << "\n";
+            return 1;
+        }
+        const auto& r = rep.value();
+        std::cout << (r.dry_run ? "[dry-run] " : "")
+                  << "Discovered=" << r.runs_discovered
+                  << " Imported=" << r.runs_imported
+                  << " Skipped=" << r.runs_skipped
+                  << " Metrics=" << r.metrics_imported << "\n";
+        return 0;
+    }
+
+    if (*run_cmd) {
+        auto res = zwirl::ml::execute_ml_run(agent, runs, run_args, run_exp, run_name);
+        if (!res) {
+            std::cerr << "Error: " << res.error().message << "\n";
+            return 1;
+        }
+        const auto& r = res.value();
+        if (json_output) {
+            std::cout << nlohmann::json{
+                {"run_id", r.run_id},
+                {"experiment", r.experiment},
+                {"status", zwirl::ml::to_string(r.status)},
+                {"exit_code", r.exit_code},
+                {"code_snapshot", r.code_snapshot ? r.code_snapshot->prefixed() : ""},
+                {"final_seal", r.final_seal ? r.final_seal->prefixed() : ""},
+            }
+                             .dump(2)
+                      << "\n";
+        } else {
+            std::cout << "Run " << r.run_id << " (" << zwirl::ml::to_string(r.status)
+                      << ", exit " << r.exit_code << ")\n";
+        }
+        return r.exit_code;
+    }
+
+    if (*runs_cmd) {
+        auto res = runs.list_runs(runs_exp, runs_limit);
+        if (!res) {
+            std::cerr << "Error: " << res.error().message << "\n";
+            return 1;
+        }
+        if (json_output) {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& r : res.value()) {
+                arr.push_back({{"run_id", r.run_id},
+                               {"experiment", r.experiment},
+                               {"name", r.name},
+                               {"status", zwirl::ml::to_string(r.status)},
+                               {"exit_code", r.exit_code},
+                               {"command", r.command}});
+            }
+            std::cout << arr.dump(2) << "\n";
+        } else {
+            for (const auto& r : res.value()) {
+                std::cout << r.run_id << "\t" << r.experiment << "\t"
+                          << zwirl::ml::to_string(r.status) << "\t" << r.command << "\n";
+            }
+        }
+        return 0;
+    }
+
+    if (*show_cmd) {
+        auto r_res = runs.get_run(show_run_id);
+        if (!r_res || !r_res.value().has_value()) {
+            std::cerr << "Error: run not found: " << show_run_id << "\n";
+            return 1;
+        }
+        const auto& r = *r_res.value();
+        auto series = runs.metrics().list_series(r.run_id);
+        auto cps = runs.list_checkpoints(r.run_id);
+        auto diags = runs.diagnose_run(r.run_id);
+
+        if (json_output) {
+            nlohmann::json s_arr = nlohmann::json::array();
+            if (series) {
+                for (const auto& s : series.value()) {
+                    s_arr.push_back({{"name", s.name},
+                                     {"count", s.count},
+                                     {"min", s.min_val},
+                                     {"max", s.max_val},
+                                     {"last", s.last_val}});
+                }
+            }
+            nlohmann::json d_arr = nlohmann::json::array();
+            if (diags) {
+                for (const auto& d : diags.value()) {
+                    d_arr.push_back({{"severity", d.severity},
+                                     {"code", d.code},
+                                     {"message", d.message}});
+                }
+            }
+            std::cout << nlohmann::json{
+                {"run_id", r.run_id},
+                {"status", zwirl::ml::to_string(r.status)},
+                {"command", r.command},
+                {"code_snapshot", r.code_snapshot ? r.code_snapshot->prefixed() : ""},
+                {"final_seal", r.final_seal ? r.final_seal->prefixed() : ""},
+                {"series", std::move(s_arr)},
+                {"checkpoints", cps ? cps.value().size() : 0},
+                {"diagnostics", std::move(d_arr)},
+            }
+                             .dump(2)
+                      << "\n";
+        } else {
+            std::cout << "Run:         " << r.run_id << " [" << zwirl::ml::to_string(r.status)
+                      << "]\n"
+                      << "Command:     " << r.command << "\n"
+                      << "Snapshot:    " << (r.code_snapshot ? r.code_snapshot->prefixed() : "")
+                      << "\n"
+                      << "Final seal:  " << (r.final_seal ? r.final_seal->prefixed() : "") << "\n";
+            if (series && !series.value().empty()) {
+                std::cout << "Metrics:\n";
+                for (const auto& s : series.value()) {
+                    std::cout << "  " << s.name << ": last=" << s.last_val << " min=" << s.min_val
+                              << " max=" << s.max_val << " (n=" << s.count << ")\n";
+                }
+            }
+            if (diags && !diags.value().empty()) {
+                std::cout << "Diagnostics:\n";
+                for (const auto& d : diags.value()) {
+                    std::cout << "  [" << d.severity << "] " << d.message << "\n";
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (*compare_cmd) {
+        auto ra = runs.get_run(cmp_a);
+        auto rb = runs.get_run(cmp_b);
+        if (!ra || !ra.value().has_value() || !rb || !rb.value().has_value()) {
+            std::cerr << "Error: one or both runs not found\n";
+            return 1;
+        }
+        auto sa = runs.metrics().list_series(cmp_a);
+        auto sb = runs.metrics().list_series(cmp_b);
+        std::cout << "Comparing " << cmp_a << " vs " << cmp_b << "\n";
+        if (sa && sb) {
+            for (const auto& a : sa.value()) {
+                for (const auto& b : sb.value()) {
+                    if (a.name == b.name) {
+                        std::cout << "  " << a.name << ": " << a.last_val << " vs " << b.last_val
+                                  << " (delta " << (b.last_val - a.last_val) << ")\n";
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (*reconstruct_cmd) {
+        const auto zwirl_dir = root / ".zwirl";
+        if (rec_resume) {
+            auto rep_res = zwirl::ml::ReconstructEngine::resume_state(
+                runs, root, zwirl_dir, rec_target);
+            if (!rep_res) {
+                std::cerr << "Error: " << rep_res.error().message << "\n";
+                return 1;
+            }
+            const auto& rep = rep_res.value();
+            if (json_output) {
+                std::cout << nlohmann::json{
+                    {"run_id", rep.run_id},
+                    {"rating", zwirl::ml::repro_rating_to_string(rep.rating)},
+                    {"workspace_dir", rep.workspace_dir.string()},
+                    {"code_restored", rep.code_restored},
+                    {"env_matched", rep.env_matched},
+                    {"data_matched", rep.data_matched},
+                    {"checkpoint_valid", rep.checkpoint_valid},
+                    {"selected_checkpoint", rep.selected_checkpoint},
+                    {"differences", rep.differences},
+                }.dump(2) << "\n";
+            } else {
+                std::cout << "Reconstructed run: " << rep.run_id << "\n"
+                          << "Rating:            " << zwirl::ml::repro_rating_to_string(rep.rating) << "\n"
+                          << "Workspace:         " << rep.workspace_dir.string() << "\n"
+                          << "Checkpoint:        " << (rep.selected_checkpoint.empty() ? "none" : rep.selected_checkpoint) << "\n";
+                for (const auto& d : rep.differences) {
+                    std::cout << "  diff: " << d << "\n";
+                }
+            }
+            return 0;
+        }
+        auto view_res = zwirl::ml::ReconstructEngine::inspect_state(runs, zwirl_dir, rec_target);
+        if (!view_res) {
+            std::cerr << "Error: " << view_res.error().message << "\n";
+            return 1;
+        }
+        const auto& v = view_res.value();
+        std::cout << "Run " << v.run.run_id << " (" << zwirl::ml::to_string(v.run.status)
+                  << ") command: " << v.run.command << "\n";
+        for (const auto& s : v.metrics) {
+            std::cout << "  " << s.name << ": last=" << s.last_val << " (n=" << s.count << ")\n";
+        }
+        std::cout << "Checkpoints: " << v.checkpoints.size() << "\n";
+        return 0;
+    }
+
+    if (*gate_cmd) {
+        zwirl::ml::ModelRegistry reg;
+        (void)reg.open(root / ".zwirl");
+        zwirl::ml::GateRequest req;
+        req.metric = gate_metric;
+        req.baseline_ref = gate_baseline;
+        req.candidate_ref = gate_candidate.empty() ? "latest" : gate_candidate;
+        req.tolerance = gate_tol;
+        req.direction = gate_dir;
+        req.seed_group_param = gate_seed_group;
+        req.min_seeds = gate_min_seeds;
+        auto res = zwirl::ml::RegressionGate::evaluate(runs, req, &reg);
+        if (!res) {
+            std::cerr << "Error: " << res.error().message << "\n";
+            return 1;
+        }
+        const auto& gr = res.value();
+        if (json_output || gate_format == "json") {
+            std::cout << zwirl::ml::RegressionGate::format_json(gr) << "\n";
+        } else if (gate_format == "md") {
+            std::cout << zwirl::ml::RegressionGate::format_markdown(gr);
+        } else if (gate_format == "junit") {
+            std::cout << zwirl::ml::RegressionGate::format_junit_xml(gr);
+        } else {
+            std::cout << zwirl::ml::RegressionGate::format_text(gr);
+        }
+        return gr.outcome == zwirl::ml::GateOutcome::Pass ? 0 : 1;
+    }
+
+    if (*save_cmd) {
         std::optional<zwirl::core::ExecutionState> exec_state;
         if (!save_exec_cmd.empty()) {
             const std::string cmd = "cd \"" + root.string() + "\" && " + save_exec_cmd;
             const int rc = std::system(cmd.c_str());
-            zwirl::core::ExecutionState es;
-            es.command = save_exec_cmd;
-            es.exit_code = rc;
-            es.working_dir = root.string();
-            exec_state = std::move(es);
+            exec_state = zwirl::core::ExecutionState{save_exec_cmd, rc, std::nullopt, std::nullopt,
+                                                     root.string()};
         }
         auto res = agent.save(save_msg, std::move(exec_state));
         if (!res) {
             std::cerr << "Error: " << res.error().message << "\n";
             return 1;
         }
-        const auto& snap = res.value();
-        if (json_output) {
-            std::cout << nlohmann::json{
-                {"snapshot_id", snap.id.prefixed()},
-                {"change_id", snap.change_id.to_string()},
-                {"message", save_msg},
-                {"state_meta", snap.state_meta ? snap.state_meta->prefixed() : ""},
-            }
-                             .dump(2)
-                      << "\n";
-        } else {
-            std::cout << "Saved " << snap.id.prefixed() << ": " << save_msg << "\n";
-        }
+        std::cout << "Saved " << res.value().id.prefixed() << "\n";
+        return 0;
+    }
+
+    if (*load_cmd) {
+        auto h = zwirl::core::Blake3Hash::parse(load_snap);
+        if (!h) return 1;
+        auto res = agent.load_state(h.value(), load_recreate_env);
+        if (!res) return 1;
+        std::cout << "Loaded state " << res.value().snapshot.id.prefixed() << "\n";
         return 0;
     }
 
     if (*start_cmd) {
-        zwirl::core::Result<zwirl::core::WorkspaceRecord> res =
-            start_from_snap.empty()
+        auto res =
+            start_from.empty()
                 ? agent.start_workspace(start_name, start_owner)
                 : [&]() -> zwirl::core::Result<zwirl::core::WorkspaceRecord> {
-                      auto h = zwirl::core::Blake3Hash::parse(start_from_snap);
+                      auto h = zwirl::core::Blake3Hash::parse(start_from);
                       if (!h) return h.error();
                       return agent.fork_workspace_from_snapshot(h.value(), start_name, start_owner);
                   }();
@@ -384,101 +790,7 @@ int main(int argc, char** argv) {
             std::cerr << "Error: " << res.error().message << "\n";
             return 1;
         }
-        if (json_output) {
-            std::cout << nlohmann::json{
-                {"workspace_id", res.value().id.to_string()},
-                {"name", res.value().name},
-            }
-                             .dump(2)
-                      << "\n";
-        } else {
-            std::cout << "Switched to new workspace '" << res.value().name << "'\n";
-        }
-        return 0;
-    }
-
-    if (*load_cmd) {
-        auto h = zwirl::core::Blake3Hash::parse(load_snap);
-        if (!h) {
-            std::cerr << "Error: " << h.error().message << "\n";
-            return 1;
-        }
-        auto res = agent.load_state(h.value(), load_recreate_env);
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
-            return 1;
-        }
-        const auto& loaded = res.value();
-        if (json_output) {
-            nlohmann::json j{
-                {"snapshot_id", loaded.snapshot.id.prefixed()},
-                {"env_recreated", loaded.env_recreated},
-            };
-            if (loaded.state_metadata.has_value()) {
-                if (loaded.state_metadata->execution.has_value()) {
-                    j["execution"] = {
-                        {"command", loaded.state_metadata->execution->command},
-                        {"exit_code", loaded.state_metadata->execution->exit_code},
-                    };
-                }
-                nlohmann::json deps = nlohmann::json::array();
-                for (const auto& d : loaded.state_metadata->dependencies) {
-                    deps.push_back({{"ecosystem", d.ecosystem}, {"manifest", d.manifest_path}});
-                }
-                j["dependencies"] = std::move(deps);
-            }
-            std::cout << j.dump(2) << "\n";
-        } else {
-            std::cout << "Loaded state " << loaded.snapshot.id.prefixed() << "\n";
-            if (loaded.state_metadata.has_value()) {
-                if (loaded.state_metadata->execution.has_value()) {
-                    std::cout << "  Execution: " << loaded.state_metadata->execution->command
-                              << " (exit " << loaded.state_metadata->execution->exit_code << ")\n";
-                }
-                for (const auto& d : loaded.state_metadata->dependencies) {
-                    std::cout << "  Dependency: " << d.ecosystem << " (" << d.manifest_path
-                              << ")\n";
-                }
-            }
-        }
-        return 0;
-    }
-
-    if (*graph_cmd) {
-        auto res = agent.snapshot_graph();
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
-            return 1;
-        }
-        if (json_output) {
-            nlohmann::json arr = nlohmann::json::array();
-            for (const auto& n : res.value()) {
-                nlohmann::json pa = nlohmann::json::array();
-                for (const auto& p : n.parents) pa.push_back(p.prefixed());
-                arr.push_back({{"snapshot_id", n.snapshot_id.prefixed()},
-                               {"parents", std::move(pa)},
-                               {"kind", zwirl::core::to_string(n.kind)},
-                               {"authors", n.authors},
-                               {"workspace_heads", n.workspace_heads},
-                               {"has_state_meta", n.has_state_meta}});
-            }
-            std::cout << arr.dump(2) << "\n";
-        } else {
-            for (const auto& n : res.value()) {
-                std::cout << "* " << n.snapshot_id.prefixed().substr(0, 15) << " ["
-                          << zwirl::core::to_string(n.kind) << "]";
-                if (!n.workspace_heads.empty()) {
-                    std::cout << " (";
-                    for (std::size_t i = 0; i < n.workspace_heads.size(); ++i) {
-                        if (i > 0) std::cout << ", ";
-                        std::cout << n.workspace_heads[i];
-                    }
-                    std::cout << ")";
-                }
-                if (n.has_state_meta) std::cout << " [state]";
-                std::cout << "\n";
-            }
-        }
+        std::cout << "Switched to workspace '" << res.value().name << "'\n";
         return 0;
     }
 
@@ -488,669 +800,315 @@ int main(int argc, char** argv) {
             std::cerr << "Error: " << res.error().message << "\n";
             return 1;
         }
-        if (json_output) {
-            std::cout << nlohmann::json{
-                {"workspace_id", res.value().id.to_string()},
-                {"name", res.value().name},
-            }
-                             .dump(2)
-                      << "\n";
-        } else {
-            std::cout << "Switched to workspace '" << res.value().name << "'\n";
-        }
+        std::cout << "Switched to workspace '" << res.value().name << "'\n";
         return 0;
     }
 
-    if (*log_cmd) {
-        auto res = agent.log(log_limit);
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
-            return 1;
-        }
-        if (json_output) {
-            nlohmann::json arr = nlohmann::json::array();
-            for (const auto& entry : res.value()) {
-                arr.push_back(nlohmann::json{
-                    {"snapshot_id", entry.snapshot.id.prefixed()},
-                    {"kind", zwirl::core::to_string(entry.snapshot.kind)},
-                    {"change_id", entry.snapshot.change_id.to_string()},
-                    {"message", entry.change ? entry.change->message : ""},
-                });
-            }
-            std::cout << arr.dump(2) << "\n";
-        } else {
-            for (const auto& entry : res.value()) {
-                std::cout << entry.snapshot.id.prefixed() << " ["
-                          << zwirl::core::to_string(entry.snapshot.kind) << "]";
-                if (entry.change && !entry.change->message.empty()) {
-                    std::cout << " " << entry.change->message;
-                }
-                std::cout << "\n";
-            }
+    if (*graph_cmd) {
+        auto res = agent.snapshot_graph();
+        if (!res) return 1;
+        for (const auto& n : res.value()) {
+            std::cout << "* " << n.snapshot_id.prefixed().substr(0, 15) << " ["
+                      << zwirl::core::to_string(n.kind) << "]\n";
         }
         return 0;
     }
-
-    if (*diff_cmd) {
-        std::optional<zwirl::core::Blake3Hash> from_h;
-        std::optional<zwirl::core::Blake3Hash> to_h;
-        if (!diff_from.empty()) {
-            auto r = zwirl::core::Blake3Hash::parse(diff_from);
-            if (!r) {
-                std::cerr << "Error: " << r.error().message << "\n";
-                return 1;
-            }
-            from_h = r.value();
-        }
-        if (!diff_to.empty()) {
-            auto r = zwirl::core::Blake3Hash::parse(diff_to);
-            if (!r) {
-                std::cerr << "Error: " << r.error().message << "\n";
-                return 1;
-            }
-            to_h = r.value();
-        }
-        auto res = agent.diff(from_h, to_h);
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
-            return 1;
-        }
-        if (json_output) {
-            nlohmann::json arr = nlohmann::json::array();
-            for (const auto& d : res.value()) {
-                arr.push_back(nlohmann::json{{"path", d.path}, {"kind", diff_kind_str(d.kind)}});
-            }
-            std::cout << arr.dump(2) << "\n";
-        } else {
-            for (const auto& d : res.value()) {
-                std::cout << diff_kind_str(d.kind) << "\t" << d.path << "\n";
-            }
-        }
-        return 0;
-    }
-
-    if (*restore_cmd) {
-        auto h = zwirl::core::Blake3Hash::parse(restore_snap);
-        if (!h) {
-            std::cerr << "Error: " << h.error().message << "\n";
-            return 1;
-        }
-        std::optional<std::string_view> only;
-        if (!restore_path.empty()) {
-            only = restore_path;
-        }
-        auto res = agent.restore(h.value(), only);
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
-            return 1;
-        }
-        if (json_output) {
-            std::cout << nlohmann::json{{"snapshot_id", res.value().id.prefixed()}}.dump(2) << "\n";
-        } else {
-            std::cout << "Restored as " << res.value().id.prefixed() << "\n";
-        }
-        return 0;
-    }
-
-    if (*undo_cmd) {
-        auto res = agent.undo();
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
-            return 1;
-        }
-        if (json_output) {
-            std::cout << nlohmann::json{{"snapshot_id", res.value().id.prefixed()}}.dump(2) << "\n";
-        } else {
-            std::cout << "Undid last operation -> " << res.value().id.prefixed() << "\n";
-        }
-        return 0;
-    }
-
-    if (*watch_cmd) {
-        auto scan_res = agent.scan_and_commit();
-        if (!scan_res) {
-            std::cerr << "Error: startup scan failed: " << scan_res.error().message << "\n";
-            return 1;
-        }
-        std::signal(SIGINT, signal_handler);
-        std::signal(SIGTERM, signal_handler);
-
-        zwirl::agent::IpcServer ipc(
-            zwirl::agent::default_ipc_endpoint(root),
-            [&agent](std::string_view req) {
-                return zwirl::agent::handle_agent_ipc_request(agent, req);
-            });
-        auto ipc_res = ipc.start();
-        if (!ipc_res) {
-            spdlog::warn("IPC server failed to start: {}", ipc_res.error().message);
-        }
-
-        auto start_res = agent.start_watching([json_output](std::size_t count) {
-            if (json_output) {
-                std::cout << nlohmann::json{{"event", "saved"}, {"count", count}}.dump() << "\n"
-                          << std::flush;
-            } else {
-                std::cout << "Saved locally (" << count << " events)\n" << std::flush;
-            }
-        });
-        if (!start_res) {
-            std::cerr << "Error: " << start_res.error().message << "\n";
-            return 1;
-        }
-        while (!g_stop_requested.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{100});
-        }
-        agent.stop_watching();
-        ipc.stop();
-        return 0;
-    }
-
-    if (*doctor_cmd) {
-        auto db_ok = agent.db().integrity_check();
-        if (!db_ok) {
-            std::cerr << "Database check failed: " << db_ok.error().message << "\n";
-            return 1;
-        }
-        auto files_res = agent.db().list_files(agent.config().active_workspace_id);
-        if (!files_res) {
-            std::cerr << "Error listing files: " << files_res.error().message << "\n";
-            return 1;
-        }
-        std::size_t verified = 0;
-        std::size_t failed = 0;
-        for (const auto& f : files_res.value()) {
-            auto v = agent.objects().verify(f.hash);
-            if (v) {
-                ++verified;
-            } else {
-                ++failed;
-                std::cerr << "Corrupt/missing object for " << f.path << ": " << v.error().message
-                          << "\n";
-            }
-        }
-        if (json_output) {
-            std::cout << nlohmann::json{
-                {"db_integrity", "ok"},
-                {"objects_verified", verified},
-                {"objects_failed", failed},
-            }
-                             .dump(2)
-                      << "\n";
-        } else {
-            std::cout << "Database: ok\nObjects verified: " << verified
-                      << ", failed: " << failed << "\n";
-        }
-        return failed == 0 ? 0 : 1;
-    }
-
-    // open_hub moved above clone_cmd
 
     if (*share_cmd) {
-        auto hub = open_hub();
-        auto res = zwirl::sync::SyncEngine::sync_workspace(agent, *hub);
+        const std::filesystem::path hpath =
+            hub_dir_arg.empty() ? (root / ".zwirl" / "hub") : std::filesystem::absolute(hub_dir_arg);
+        zwirl::sync::LocalHub hub(hpath);
+        (void)hub.init();
+        auto res = zwirl::sync::SyncEngine::sync_workspace(agent, hub);
         if (!res) {
             std::cerr << "Error: " << res.error().message << "\n";
             return 1;
         }
-        const auto& r = res.value();
-        if (json_output) {
-            std::cout << nlohmann::json{
-                {"synced", r.synced},
-                {"had_conflicts", r.had_conflicts},
-                {"new_head", r.new_head ? r.new_head->prefixed() : ""},
-                {"conflicts", r.conflicts.size()},
-                {"secret_warnings", r.secret_warnings.size()},
-            }
-                             .dump(2)
-                      << "\n";
-        } else {
-            std::cout << (r.synced ? "Synced" : "Sync paused (conflicts)") << "\n";
-            for (const auto& sw : r.secret_warnings) {
-                std::cout << "Warning: potential secret (" << sw.rule_name << ") on line "
-                          << sw.line << ": " << sw.redacted_preview << "\n";
-            }
-        }
-        return r.had_conflicts ? 2 : 0;
+        std::cout << (res.value().synced ? "Synced" : "Sync paused (conflicts)") << "\n";
+        return 0;
     }
 
-    if (*fetch_cmd) {
-        auto wid = zwirl::core::UuidV7::parse(fetch_ws_id);
-        if (!wid) {
-            std::cerr << "Error: " << wid.error().message << "\n";
+    if (*table_set_cmd) {
+        zwirl::ml::ResultsTable tbl;
+        if (auto r = tbl.open(root / ".zwirl"); !r) {
+            std::cerr << "Error: " << r.error().message << "\n";
             return 1;
         }
-        auto hub = open_hub();
-        auto res = zwirl::sync::SyncEngine::fetch(agent, *hub, wid.value());
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
+        auto r = tbl.set_manual_cell(tset_run, tset_col, tset_val, zwirl::ml::CellSource::Manual,
+                                     tset_note);
+        if (!r) {
+            std::cerr << "Error: " << r.error().message << "\n";
             return 1;
         }
-        if (json_output) {
-            std::cout << nlohmann::json{{"fetched_snapshot", res.value().id.prefixed()}}.dump(2)
-                      << "\n";
+        std::cout << "Updated " << tset_run << " [" << tset_col << "] = " << tset_val << "\n";
+        return 0;
+    }
+
+    if (*table_import_cmd) {
+        zwirl::ml::ResultsTable tbl;
+        if (auto r = tbl.open(root / ".zwirl"); !r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
+        }
+        std::ifstream in(timport_file);
+        if (!in.is_open()) {
+            std::cerr << "Error: cannot open " << timport_file << "\n";
+            return 1;
+        }
+        std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        auto r = tbl.import_csv(runs, content);
+        if (!r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
+        }
+        std::cout << "Imported " << r.value() << " cells\n";
+        return 0;
+    }
+
+    if (*report_cmd) {
+        zwirl::ml::ResultsTable tbl;
+        if (auto r = tbl.open(root / ".zwirl"); !r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
+        }
+        auto view_res = tbl.build_table(runs, report_query, report_sort, false);
+        if (!view_res) {
+            std::cerr << "Error: " << view_res.error().message << "\n";
+            return 1;
+        }
+        std::string rendered;
+        if (report_format == "csv") {
+            rendered = zwirl::ml::ResultsTable::export_csv(view_res.value());
+        } else if (report_format == "md") {
+            rendered = zwirl::ml::ResultsTable::export_markdown(view_res.value());
+        } else if (report_format == "latex") {
+            rendered = zwirl::ml::ResultsTable::export_latex(view_res.value());
         } else {
-            std::cout << "Fetched " << res.value().id.prefixed() << "\n";
+            rendered = zwirl::ml::ResultsTable::export_html_report(view_res.value());
+        }
+        if (report_out.empty()) {
+            std::cout << rendered;
+        } else {
+            std::ofstream out(report_out, std::ios::trunc);
+            out << rendered;
+            std::cout << "Wrote report to " << report_out << "\n";
         }
         return 0;
     }
 
-    if (*review_cmd) {
-        auto sid = zwirl::core::Blake3Hash::parse(review_snap_id);
-        if (!sid) {
-            std::cerr << "Error: " << sid.error().message << "\n";
+    if (*submit_cmd) {
+        zwirl::ml::JobQueue jq;
+        if (auto r = jq.open(root / ".zwirl"); !r) {
+            std::cerr << "Error: " << r.error().message << "\n";
             return 1;
         }
-        auto res = zwirl::sync::SyncEngine::review(agent, sid.value());
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
+        zwirl::ml::JobSubmitRequest req;
+        req.command = sub_cmd_str;
+        req.name = sub_name;
+        req.priority = sub_prio;
+        req.gpus_required = sub_gpus;
+        req.cpus_required = sub_cpus;
+        req.memory_mb_required = sub_mem;
+        req.after_job_id = sub_after;
+        req.every_sec = sub_every;
+        req.max_retries = sub_retries;
+        auto r = jq.submit(req);
+        if (!r) {
+            std::cerr << "Error: " << r.error().message << "\n";
             return 1;
         }
-        if (json_output) {
-            nlohmann::json diffs = nlohmann::json::array();
-            for (const auto& d : res.value().diffs) {
-                diffs.push_back({{"path", d.path}, {"kind", diff_kind_str(d.kind)}});
-            }
-            nlohmann::json warns = nlohmann::json::array();
-            for (const auto& w : res.value().interference_warnings) {
-                warns.push_back({{"symbol", w.symbol},
-                                 {"removed_in", w.removed_or_renamed_in},
-                                 {"used_in", w.used_in}});
-            }
-            std::cout << nlohmann::json{
-                {"snapshot", res.value().target_snapshot.prefixed()},
-                {"diffs", std::move(diffs)},
-                {"interference_warnings", std::move(warns)},
-            }
-                             .dump(2)
-                      << "\n";
-        } else {
-            for (const auto& d : res.value().diffs) {
-                std::cout << diff_kind_str(d.kind) << "\t" << d.path << "\n";
-            }
-            for (const auto& w : res.value().interference_warnings) {
-                std::cout << "Interference warning: symbol '" << w.symbol << "' changed in "
-                          << w.removed_or_renamed_in << " and used in " << w.used_in << "\n";
-            }
-        }
+        std::cout << "Submitted job " << r.value().job_id << "\n";
         return 0;
     }
 
-    if (*workspaces_cmd) {
-        auto res = agent.list_workspaces();
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
+    if (*queue_cmd) {
+        zwirl::ml::JobQueue jq;
+        if (auto r = jq.open(root / ".zwirl"); !r) {
+            std::cerr << "Error: " << r.error().message << "\n";
             return 1;
         }
-        if (json_output) {
-            nlohmann::json arr = nlohmann::json::array();
-            for (const auto& ws : res.value()) {
-                arr.push_back({{"id", ws.id.to_string()},
-                               {"name", ws.name},
-                               {"active", ws.id == agent.config().active_workspace_id}});
+        if (queue_run_next) {
+            zwirl::ml::ResourcePool pool;
+            auto ran = jq.run_next_blocking(agent, runs, pool);
+            if (!ran) {
+                std::cerr << "Error: " << ran.error().message << "\n";
+                return 1;
             }
-            std::cout << arr.dump(2) << "\n";
-        } else {
-            for (const auto& ws : res.value()) {
-                const bool active = (ws.id == agent.config().active_workspace_id);
-                std::cout << (active ? "* " : "  ") << ws.name << "\n";
-            }
-        }
-        return 0;
-    }
-
-    if (*remote_cmd) {
-        if (remote_url_arg.empty()) {
-            if (agent.config().remote_url.empty()) {
-                std::cout << "(no remote configured)\n";
+            if (!ran.value().has_value()) {
+                std::cout << "No eligible queued jobs.\n";
             } else {
-                std::cout << agent.config().remote_url << " (" << agent.config().remote_branch
-                          << ")\n";
+                std::cout << "Job " << ran.value()->job_id << " finished with status "
+                          << zwirl::ml::job_status_to_string(ran.value()->status) << "\n";
             }
             return 0;
         }
-        auto res = agent.set_remote(remote_url_arg, remote_branch_arg);
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
-            return 1;
+        auto jobs = jq.list_jobs();
+        if (!jobs) return 1;
+        for (const auto& j : jobs.value()) {
+            std::cout << j.job_id << " [" << zwirl::ml::job_status_to_string(j.status)
+                      << "] prio=" << j.priority << " gpus=" << j.gpus_required
+                      << " cmd=" << j.command << "\n";
         }
-        std::cout << "Remote set to " << remote_url_arg << " (" << remote_branch_arg << ")\n";
         return 0;
     }
 
-    if (*push_cmd) {
-        const std::string url =
-            push_remote_arg.empty() ? agent.config().remote_url : push_remote_arg;
-        const std::string branch =
-            push_branch_arg.empty() ? agent.config().remote_branch : push_branch_arg;
-        if (url.empty()) {
-            std::cerr << "Error: no remote configured. Run `zwirl remote <url>` first.\n";
+    if (*cancel_cmd) {
+        zwirl::ml::JobQueue jq;
+        if (auto r = jq.open(root / ".zwirl"); !r) {
+            std::cerr << "Error: " << r.error().message << "\n";
             return 1;
         }
-        auto st = agent.status();
-        if (!st || !st.value().local_head.has_value()) {
-            auto saved = agent.save("push snapshot");
-            if (!saved) {
-                std::cerr << "Error: " << saved.error().message << "\n";
-                return 1;
-            }
-            st = agent.status();
-        }
-        zwirl::git::GitRemoteConfig rcfg;
-        rcfg.remote_url = url;
-        rcfg.branch = branch;
-        rcfg.token = hub_token;
-        rcfg.provider = zwirl::git::GitHostAdapter::detect_provider(url);
-
-        const auto mirror_dir = root / ".zwirl" / "git-mirror";
-        auto res = zwirl::git::GitHostAdapter::push_snapshot(
-            agent, *st.value().local_head, mirror_dir, rcfg, "Zwirl push");
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
+        auto r = jq.cancel_job(cancel_job_id);
+        if (!r) {
+            std::cerr << "Error: " << r.error().message << "\n";
             return 1;
         }
-        if (res.value().external_push_detected) {
-            std::cerr << "Remote has newer commits. Run `zwirl pull` first to merge safely.\n";
-            return 2;
-        }
-        std::cout << "Pushed " << res.value().commit_oid << " to "
-                  << zwirl::git::GitHostAdapter::provider_name(rcfg.provider) << " (" << branch
-                  << ")\n";
+        std::cout << "Cancelled job " << cancel_job_id << "\n";
         return 0;
     }
 
-    if (*pull_cmd) {
-        if (pull_snap_id.empty()) {
-            // Pull from configured Git remote (GitHub / GitLab / Codeberg)
-            const std::string url =
-                pull_remote_arg.empty() ? agent.config().remote_url : pull_remote_arg;
-            const std::string branch =
-                pull_branch_arg.empty() ? agent.config().remote_branch : pull_branch_arg;
-            if (url.empty()) {
-                std::cerr << "Error: no remote configured and no snapshot hash provided.\n";
-                return 1;
-            }
-            zwirl::git::GitRemoteConfig rcfg;
-            rcfg.remote_url = url;
-            rcfg.branch = branch;
-            rcfg.token = hub_token;
-            rcfg.provider = zwirl::git::GitHostAdapter::detect_provider(url);
-            const auto mirror_dir = root / ".zwirl" / "git-mirror";
-            auto res = zwirl::git::GitHostAdapter::fetch_and_import(agent, mirror_dir, rcfg);
-            if (!res) {
-                std::cerr << "Error: " << res.error().message << "\n";
-                return 1;
-            }
-            std::cout << "Pulled and imported " << res.value().snapshot.id.prefixed() << "\n";
-            return 0;
-        }
-        auto sid = zwirl::core::Blake3Hash::parse(pull_snap_id);
-        auto bid = zwirl::core::Blake3Hash::parse(pull_base_id);
-        if (!sid || !bid) {
-            std::cerr << "Error: invalid snapshot hash\n";
+    if (*diagnose_cmd) {
+        zwirl::ml::DiagnosticsEngine diag;
+        zwirl::ml::AlertManager alerts;
+        if (auto r = diag.open(root / ".zwirl"); !r) return 1;
+        (void)alerts.open(root / ".zwirl");
+        zwirl::ml::DiagnosticConfig cfg;
+        cfg.divergence_factor = diag_div;
+        auto findings = diag.analyze_and_store(runs, diag_run_id, cfg, &alerts);
+        if (!findings) {
+            std::cerr << "Error: " << findings.error().message << "\n";
             return 1;
         }
-        auto hub = open_hub();
-        auto res = zwirl::sync::SyncEngine::pull(agent, *hub, sid.value(), bid.value(), pull_paths);
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
-            return 1;
-        }
-        if (json_output) {
-            std::cout << nlohmann::json{
-                {"pulled", res.value().synced},
-                {"had_conflicts", res.value().had_conflicts},
-                {"new_head", res.value().new_head ? res.value().new_head->prefixed() : ""},
-            }
-                             .dump(2)
-                      << "\n";
+        if (findings.value().empty()) {
+            std::cout << "No issues detected for " << diag_run_id << "\n";
         } else {
-            std::cout << (res.value().synced ? "Pulled cleanly" : "Pull has conflicts") << "\n";
-        }
-        return res.value().had_conflicts ? 2 : 0;
-    }
-
-    if (*conflicts_cmd) {
-        auto res = agent.db().list_conflicts("open");
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
-            return 1;
-        }
-        if (json_output) {
-            nlohmann::json arr = nlohmann::json::array();
-            for (const auto& c : res.value()) {
-                arr.push_back({{"id", c.id.to_string()},
-                               {"kind", c.kind},
-                               {"file_id", c.file_id.to_string()},
-                               {"status", c.status}});
-            }
-            std::cout << arr.dump(2) << "\n";
-        } else {
-            for (const auto& c : res.value()) {
-                std::cout << c.id.to_string() << "\t" << c.kind << "\t" << c.status << "\n";
+            for (const auto& f : findings.value()) {
+                std::cout << "[" << f.severity << "] " << f.code << ": " << f.message << "\n";
             }
         }
         return 0;
     }
 
-    if (*resolve_cmd) {
-        auto cid = zwirl::core::UuidV7::parse(resolve_id);
-        if (!cid) {
-            std::cerr << "Error: " << cid.error().message << "\n";
-            return 1;
-        }
-        auto res = agent.resolve_conflict(cid.value(), resolve_choice);
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
-            return 1;
-        }
-        std::cout << "Resolved conflict " << resolve_id << " (" << resolve_choice << ")\n";
+    if (*alert_add_cmd) {
+        zwirl::ml::AlertManager alerts;
+        if (auto r = alerts.open(root / ".zwirl"); !r) return 1;
+        zwirl::ml::AlertRule rule;
+        rule.name = al_name;
+        rule.condition = al_cond;
+        rule.sink = zwirl::ml::alert_sink_from_string(al_sink);
+        rule.target_ref = al_target;
+        rule.secret_env_var = al_secret_env;
+        auto r = alerts.add_rule(rule);
+        if (!r) return 1;
+        std::cout << "Added alert rule " << r.value().rule_id << "\n";
         return 0;
     }
 
-    if (*land_cmd) {
-        auto hub = open_hub();
-        zwirl::sync::LandingPolicy policy;
-        policy.confirm_interference = land_confirm_interference;
-        policy.check_command = land_check_cmd;
-        auto res = zwirl::sync::SyncEngine::land(agent, *hub, policy);
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
-            return 1;
-        }
-        const auto& r = res.value();
-        if (json_output) {
-            std::cout << nlohmann::json{
-                {"landed", r.landed},
-                {"blocked_reason", r.blocked_reason},
-                {"new_shared_head", r.new_shared_head ? r.new_shared_head->prefixed() : ""},
-            }
-                             .dump(2)
-                      << "\n";
-        } else {
-            if (r.landed) {
-                std::cout << "Landed " << r.new_shared_head->prefixed() << "\n";
-            } else {
-                std::cout << "Landing blocked: " << r.blocked_reason << "\n";
+    if (*alert_list_cmd) {
+        zwirl::ml::AlertManager alerts;
+        if (auto r = alerts.open(root / ".zwirl"); !r) return 1;
+        auto rules = alerts.list_rules();
+        auto queue = alerts.list_queue();
+        if (rules) {
+            for (const auto& r : rules.value()) {
+                std::cout << "Rule " << r.rule_id << ": " << r.condition << " -> "
+                          << zwirl::ml::alert_sink_to_string(r.sink) << "\n";
             }
         }
-        return r.landed ? 0 : 2;
-    }
-
-    if (*annotate_cmd) {
-        auto res = agent.annotate(annotate_path);
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
-            return 1;
-        }
-        if (json_output) {
-            nlohmann::json arr = nlohmann::json::array();
-            for (const auto& l : res.value()) {
-                arr.push_back({{"line", l.line_number},
-                               {"change_id", l.change_id.to_string()},
-                               {"author", l.author},
-                               {"text", l.text}});
-            }
-            std::cout << arr.dump(2) << "\n";
-        } else {
-            for (const auto& l : res.value()) {
-                std::cout << l.change_id.to_string().substr(0, 8) << " (" << l.author << ") "
-                          << l.line_number << ": " << l.text << "\n";
+        if (queue) {
+            for (const auto& e : queue.value()) {
+                std::cout << "Event #" << e.id << " [" << e.status << "] run=" << e.run_id << "\n";
             }
         }
         return 0;
     }
 
-    if (*tag_cmd) {
-        if (tag_name.empty()) {
-            auto tags = agent.list_tags();
-            if (!tags) return 1;
-            for (const auto& t : tags.value()) {
-                std::cout << t.name << "\t" << t.snapshot_id.prefixed() << "\n";
-            }
-        } else {
-            auto res = agent.create_tag(tag_name);
-            if (!res) {
-                std::cerr << "Error: " << res.error().message << "\n";
-                return 1;
-            }
-            std::cout << "Tagged " << tag_name << "\n";
+    if (*model_reg_cmd) {
+        zwirl::ml::ModelRegistry reg;
+        if (auto r = reg.open(root / ".zwirl"); !r) return 1;
+        auto r = reg.register_version(mr_name, mr_run, mr_art, mr_hash, mr_actor, mr_card);
+        if (!r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
         }
+        std::cout << "Registered " << r.value().model_name << ":v" << r.value().version << "\n";
         return 0;
     }
 
-    if (*env_cmd) {
-        auto envs = agent.detect_environments();
-        if (json_output) {
-            nlohmann::json arr = nlohmann::json::array();
-            for (const auto& e : envs) {
-                arr.push_back({{"ecosystem", e.ecosystem},
-                               {"manifest", e.manifest_file},
-                               {"install_command", e.install_command}});
-            }
-            std::cout << arr.dump(2) << "\n";
-        } else {
-            for (const auto& e : envs) {
-                std::cout << e.ecosystem << " (" << e.manifest_file << "): " << e.install_command
-                          << " [requires approval]\n";
-            }
+    if (*model_fetch_cmd) {
+        zwirl::ml::ModelRegistry reg;
+        if (auto r = reg.open(root / ".zwirl"); !r) return 1;
+        auto r = reg.fetch_model(mf_ref);
+        if (!r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
         }
+        std::cout << r.value().model_name << ":v" << r.value().version
+                  << " stage=" << zwirl::ml::model_stage_to_string(r.value().stage)
+                  << " run=" << r.value().run_id << "\n";
         return 0;
     }
 
-    if (*gc_cmd) {
-        std::set<zwirl::core::Blake3Hash> reachable;
-        auto hist = agent.log(10000);
-        if (hist) {
-            for (const auto& entry : hist.value()) {
-                reachable.insert(entry.snapshot.id);
-                reachable.insert(entry.snapshot.tree);
-                auto tb = agent.objects().get_bytes(entry.snapshot.tree);
-                if (tb) {
-                    auto tree = zwirl::core::TreeObject::deserialize(tb.value());
-                    if (tree) {
-                        for (const auto& te : tree.value().entries) reachable.insert(te.hash);
-                    }
+    if (*model_promote_cmd) {
+        zwirl::ml::ModelRegistry reg;
+        if (auto r = reg.open(root / ".zwirl"); !r) return 1;
+        auto r = reg.request_promotion(mp_name, mp_ver,
+                                       zwirl::ml::model_stage_from_string(mp_stage),
+                                       mp_actor, mp_reason);
+        if (!r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
+        }
+        std::cout << "Created promotion request " << r.value().request_id << "\n";
+        return 0;
+    }
+
+    if (*model_approve_cmd) {
+        zwirl::ml::ModelRegistry reg;
+        if (auto r = reg.open(root / ".zwirl"); !r) return 1;
+        auto r = reg.approve_promotion(ma_req, ma_actor, ma_role, true);
+        if (!r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
+        }
+        std::cout << "Approved " << r.value().request_id << "\n";
+        return 0;
+    }
+
+    if (*sweep_create_cmd) {
+        zwirl::ml::SweepController sw;
+        if (auto r = sw.open(root / ".zwirl"); !r) return 1;
+        std::vector<zwirl::ml::SweepParamSpec> space;
+        try {
+            auto arr = nlohmann::json::parse(sw_space_json);
+            for (const auto& item : arr) {
+                zwirl::ml::SweepParamSpec p;
+                p.name = item.value("name", "");
+                p.type = item.value("type", "float");
+                p.low = item.value("low", 0.0);
+                p.high = item.value("high", 1.0);
+                if (item.contains("choices")) {
+                    p.choices = item["choices"].get<std::vector<std::string>>();
                 }
+                space.push_back(std::move(p));
             }
+        } catch (...) {
         }
-        auto tags = agent.list_tags();
-        if (tags) {
-            for (const auto& t : tags.value()) reachable.insert(t.snapshot_id);
-        }
-        auto removed = agent.objects().gc(reachable);
-        if (!removed) {
-            std::cerr << "Error: " << removed.error().message << "\n";
-            return 1;
-        }
-        std::cout << "Garbage collected " << removed.value() << " unreachable objects\n";
+        auto r = sw.create_sweep(sw_id, sw_metric, sw_dir, space, sw_max);
+        if (!r) return 1;
+        std::cout << "Sweep '" << sw_id << "' ready (max_trials=" << sw_max << ")\n";
         return 0;
     }
 
-    if (*bisect_cmd) {
-        auto g = zwirl::core::Blake3Hash::parse(bisect_good);
-        auto b = zwirl::core::Blake3Hash::parse(bisect_bad);
-        if (!g || !b) {
-            std::cerr << "Error: invalid snapshot hash\n";
-            return 1;
-        }
-        auto res = agent.bisect(g.value(), b.value(), [&](const zwirl::core::SnapshotRecord& s) {
-            (void)agent.restore(s.id);
-            const std::string cmd = "cd \"" + root.string() + "\" && " + bisect_cmd_str;
-            return std::system(cmd.c_str()) == 0;
-        });
-        if (!res || !res.value().has_value()) {
-            std::cerr << "Bisect could not isolate a breaking snapshot\n";
-            return 1;
-        }
-        std::cout << "First bad snapshot: " << res.value()->prefixed() << "\n";
-        return 0;
-    }
-
-    if (*connect_cmd) {
-        if (connect_mode == "push" || connect_mode == "pull") {
-            if (connect_remote.empty()) {
-                std::cerr << "Error: --remote is required for push/pull\n";
-                return 1;
-            }
-            zwirl::git::GitRemoteConfig rcfg;
-            rcfg.remote_url = connect_remote;
-            rcfg.branch = connect_branch;
-            rcfg.token = hub_token;
-            if (connect_provider == "github") rcfg.provider = zwirl::git::GitProvider::GitHub;
-            else if (connect_provider == "gitlab") rcfg.provider = zwirl::git::GitProvider::GitLab;
-            else if (connect_provider == "codeberg") rcfg.provider = zwirl::git::GitProvider::Codeberg;
-            else rcfg.provider = zwirl::git::GitHostAdapter::detect_provider(connect_remote);
-
-            if (connect_mode == "push") {
-                auto st = agent.status();
-                if (!st || !st.value().local_head.has_value()) {
-                    std::cerr << "Error: no local head snapshot to push\n";
-                    return 1;
-                }
-                auto res = zwirl::git::GitHostAdapter::push_snapshot(
-                    agent, *st.value().local_head, connect_dir, rcfg, "Zwirl push");
-                if (!res) {
-                    std::cerr << "Error: " << res.error().message << "\n";
-                    return 1;
-                }
-                if (res.value().external_push_detected) {
-                    std::cerr << "External commits detected on remote; pull and reconcile first\n";
-                    return 2;
-                }
-                std::cout << "Pushed commit " << res.value().commit_oid << " to "
-                          << zwirl::git::GitHostAdapter::provider_name(rcfg.provider) << "\n";
-            } else {
-                auto res = zwirl::git::GitHostAdapter::fetch_and_import(agent, connect_dir, rcfg);
-                if (!res) {
-                    std::cerr << "Error: " << res.error().message << "\n";
-                    return 1;
-                }
-                std::cout << "Pulled and imported snapshot " << res.value().snapshot.id.prefixed()
-                          << "\n";
-            }
-            return 0;
-        }
-
-        if (connect_mode == "export") {
-            auto st = agent.status();
-            if (!st || !st.value().local_head.has_value()) {
-                std::cerr << "Error: no local head snapshot to export\n";
-                return 1;
-            }
-            auto res = zwirl::git::GitBridge::export_snapshot(
-                agent, *st.value().local_head, connect_dir, "Zwirl export");
-            if (!res) {
-                std::cerr << "Error: " << res.error().message << "\n";
-                return 1;
-            }
-            std::cout << "Exported Git commit " << res.value().commit_oid << "\n";
+    if (*sweep_next_cmd) {
+        zwirl::ml::SweepController sw;
+        if (auto r = sw.open(root / ".zwirl"); !r) return 1;
+        auto r = sw.next_trial(swn_id);
+        if (!r) return 1;
+        if (!r.value().has_value()) {
+            std::cout << "Sweep '" << swn_id << "' completed all trials\n";
         } else {
-            auto res = zwirl::git::GitBridge::import_head(agent, connect_dir);
-            if (!res) {
-                std::cerr << "Error: " << res.error().message << "\n";
-                return 1;
-            }
-            std::cout << "Imported snapshot " << res.value().snapshot.id.prefixed() << "\n";
+            std::cout << "Trial #" << r.value()->trial_index << ": " << r.value()->params_json << "\n";
         }
         return 0;
     }

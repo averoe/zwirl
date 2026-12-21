@@ -5,9 +5,9 @@ out/
 .zwirl/
 .kiro/
 vcpkg_installed/
-sdk/typescript/node_modules/
-sdk/typescript/dist/
-npm-packages/*/bin/zwirl*
+sdk/python/dist/
+sdk/python/build/
+sdk/python/zwirl/bin/
 CMakeUserPresets.json
 *.user
 *.suo

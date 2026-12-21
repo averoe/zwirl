@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zwirl"
+version = "0.2.0"
+description = "Local-first ML experiment versioning, crash-safe checkpointing, and reconstruction"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "Apache-2.0"}
+dependencies = []
+
+[project.scripts]
+zwirl = "zwirl._cli:main"
+zwirl-hub = "zwirl._cli:main_hub"
+
+[project.optional-dependencies]
+sweeps = ["optuna>=3.0"]
+mlflow = ["mlflow>=2.0"]
+
+[tool.setuptools.packages.find]
+include = ["zwirl*"]
+
+[tool.setuptools.package-data]
+zwirl = ["bin/*"]

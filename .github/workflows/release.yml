@@ -16,16 +16,19 @@ jobs:
             artifact_name: zwirl-linux-x64
             binary_name: zwirl
             hub_binary_name: zwirl-hub
+            wheel_plat: manylinux_2_17_x86_64
           - os: macos-latest
             preset: default
             artifact_name: zwirl-macos-x64
             binary_name: zwirl
             hub_binary_name: zwirl-hub
+            wheel_plat: macosx_11_0_x86_64
           - os: windows-latest
             preset: default
             artifact_name: zwirl-windows-x64
             binary_name: zwirl.exe
             hub_binary_name: zwirl-hub.exe
+            wheel_plat: win_amd64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -79,7 +82,6 @@ jobs:
           cp build/${{ matrix.preset }}/src/hub/${{ matrix.hub_binary_name }} dist/
           cp LICENSE dist/
           cp README.md dist/
-          cp THIRD_PARTY_NOTICES dist/
           cd dist
           tar -czf ../${{ matrix.artifact_name }}.tar.gz .
           cd ..
@@ -98,9 +100,37 @@ jobs:
           Copy-Item $hubExe.FullName dist\
           Copy-Item LICENSE dist\
           Copy-Item README.md dist\
-          Copy-Item THIRD_PARTY_NOTICES dist\
           Compress-Archive -Path dist\* -DestinationPath ${{ matrix.artifact_name }}.zip
           (Get-FileHash ${{ matrix.artifact_name }}.zip -Algorithm SHA256).Hash.ToLower() + "  ${{ matrix.artifact_name }}.zip" | Out-File -Encoding ASCII ${{ matrix.artifact_name }}.zip.sha256
+
+      - name: Build platform Python wheel with bundled binaries (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p sdk/python/zwirl/bin
+          cp build/${{ matrix.preset }}/src/cli/${{ matrix.binary_name }} sdk/python/zwirl/bin/
+          cp build/${{ matrix.preset }}/src/hub/${{ matrix.hub_binary_name }} sdk/python/zwirl/bin/
+          python3 -m pip install --upgrade pip build wheel
+          python3 -m build --wheel --outdir wheelhouse sdk/python
+          python3 -m wheel tags --platform-tag ${{ matrix.wheel_plat }} --remove wheelhouse/*.whl
+          rm -rf sdk/python/zwirl/bin
+
+      - name: Build platform Python wheel with bundled binaries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path sdk\python\zwirl\bin
+          Copy-Item dist\${{ matrix.binary_name }} sdk\python\zwirl\bin\
+          Copy-Item dist\${{ matrix.hub_binary_name }} sdk\python\zwirl\bin\
+          python -m pip install --upgrade pip build wheel
+          python -m build --wheel --outdir wheelhouse sdk\python
+          python -m wheel tags --platform-tag ${{ matrix.wheel_plat }} --remove wheelhouse\*.whl
+          Remove-Item -Recurse -Force sdk\python\zwirl\bin
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}-wheel
+          path: wheelhouse/*.whl
 
       - name: Upload artifact (Unix)
         if: runner.os != 'Windows'
@@ -120,8 +150,25 @@ jobs:
             ${{ matrix.artifact_name }}.zip
             ${{ matrix.artifact_name }}.zip.sha256
 
+  python-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build Python wheel and sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build sdk/python
+          python scripts/install_smoke_test.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zwirl-python-dist
+          path: sdk/python/dist/*
+
   create-release:
-    needs: build-binaries
+    needs: [build-binaries, python-package]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -152,6 +199,7 @@ jobs:
           files: |
             artifacts/**/*.tar.gz
             artifacts/**/*.zip
+            artifacts/**/*.whl
             SHA256SUMS
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

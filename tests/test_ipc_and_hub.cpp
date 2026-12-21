@@ -1,7 +1,6 @@
 #include "zwirl/agent/ipc.hpp"
 #include "zwirl/capture/hooks.hpp"
 #include "zwirl/hub/hub_server.hpp"
-#include "zwirl/sync/collaboration.hpp"
 #include "zwirl/sync/http_hub.hpp"
 #include "zwirl/sync/sync_engine.hpp"
 
@@ -110,38 +109,6 @@ TEST(HubHttpTest, NetworkedHubSyncAuthAndFetch) {
     EXPECT_FALSE(std::filesystem::exists(bob_dir.path() / "app.txt"));
 
     server.stop();
-}
-
-TEST(CollaborationTest, ReviewCommentRepositioningApprovalsAndWebhooks) {
-    ReviewManager rm;
-    const auto cid = UuidV7::generate();
-    const auto s1 = Blake3Hash::from_string("snap1");
-    const auto s2 = Blake3Hash::from_string("snap2");
-    const auto s3 = Blake3Hash::from_string("snap3");
-
-    rm.add_comment(cid, s1, "src/a.cpp", 2, "int x = 1;", "bob", "Check this");
-    rm.approve(cid, s1, "bob");
-    EXPECT_EQ(rm.active_approvals(cid, s1), 1u);
-    EXPECT_EQ(rm.active_approvals(cid, s2), 0u);  // Cleared on new snapshot
-
-    // Line shifted down by 1 -> comment repositions to line 3
-    rm.reposition_comments("src/a.cpp", s2, "// header\nint y = 0;\nint x = 1;\n");
-    EXPECT_EQ(rm.comments()[0].line, 3u);
-    EXPECT_FALSE(rm.comments()[0].outdated);
-
-    // Line removed -> marked outdated
-    rm.reposition_comments("src/a.cpp", s3, "// header\nint y = 0;\n");
-    EXPECT_TRUE(rm.comments()[0].outdated);
-
-    NotificationManager nm;
-    nm.push_notification("alice", "review", "Bob commented");
-    EXPECT_EQ(nm.unread_for("alice").size(), 1u);
-
-    const auto wid = nm.register_webhook("https://example.com/hook", "shh");
-    const auto sig = NotificationManager::sign_webhook_payload("shh", R"({"ev":1})");
-    EXPECT_TRUE(sig.starts_with("b3:"));
-    for (int i = 0; i < 5; ++i) nm.record_webhook_attempt(wid, false);
-    EXPECT_TRUE(nm.webhooks()[0].disabled);
 }
 
 TEST(HooksTest, UserConfiguredHookRunsAndCanBlock) {

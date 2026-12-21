@@ -1,0 +1,20 @@
+name: Zwirl ML Regression Gate Example
+
+on:
+  pull_request:
+
+jobs:
+  ml-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run candidate evaluation
+        run: zwirl run --exp ci -- python eval.py
+      - name: Evaluate regression gate
+        run: zwirl gate --metric val_acc --baseline production --tolerance 0.005 --direction max --format junit > gate-results.xml
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwirl-gate-junit
+          path: gate-results.xml

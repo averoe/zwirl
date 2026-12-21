@@ -2,7 +2,6 @@ add_library(zwirl_sync STATIC
     src/hub.cpp
     src/http_hub.cpp
     src/sync_engine.cpp
-    src/collaboration.cpp
 )
 
 target_include_directories(zwirl_sync

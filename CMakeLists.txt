@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(Zwirl
     VERSION 0.1.0
-    DESCRIPTION "Local-first, offline-first version control and collaboration platform"
+    DESCRIPTION "Local-first, offline-first ML experiment versioning, checkpointing, and reconstruction platform"
     LANGUAGES C CXX
 )
 
@@ -133,8 +133,8 @@ add_subdirectory(src/merge)
 add_subdirectory(src/agent)
 add_subdirectory(src/sync)
 add_subdirectory(src/security)
-add_subdirectory(src/git)
 add_subdirectory(src/hub)
+add_subdirectory(src/ml)
 add_subdirectory(src/cli)
 
 if(ZWIRL_BUILD_TESTS)

@@ -1,0 +1,6 @@
+
+[mlflow]
+mlflow>=2.0
+
+[sweeps]
+optuna>=3.0

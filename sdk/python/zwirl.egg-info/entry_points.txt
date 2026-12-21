@@ -1,0 +1,3 @@
+[console_scripts]
+zwirl = zwirl._cli:main
+zwirl-hub = zwirl._cli:main_hub

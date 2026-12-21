@@ -13,15 +13,20 @@ add_executable(zwirl_tests
     test_ipc_and_hub.cpp
     test_eval_and_fault.cpp
     test_state_graph.cpp
+    test_ml.cpp
+    test_ml_stages7_10.cpp
+    test_ml_stages11_16.cpp
+    test_ml_stages17_20.cpp
+    test_ml_advanced.cpp
 )
 
 target_link_libraries(zwirl_tests
     PRIVATE
+        zwirl_ml
         zwirl_agent
         zwirl_merge
         zwirl_sync
         zwirl_security
-        zwirl_git
         zwirl_hub_lib
         zwirl_compiler_flags
         GTest::gtest_main
