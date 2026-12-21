@@ -289,7 +289,6 @@ Findings are stored in `ml_diagnostics` and forwarded to `AlertManager` if attac
 * **Baseline Resolution**: accepts explicit `run_id`, `latest`, or `ModelRegistry` reference (`model@production`, `model:v1`).
 * **Seed Aware Evaluation**: when `seed_group_param` is set, averages all runs sharing that parameter value and requires `baseline_n >= min_seeds` and `candidate_n >= min_seeds`.
 * **Formats**: `text`, `json`, `md`, `junit` (JUnit `<testsuite>` XML with `<failure>` / `<skipped>` nodes).
-* **Workflow Template**: `.github/workflows/zwirl-gate-example.yml`.
 
 ---
 
@@ -381,4 +380,4 @@ Location: `sdk/python/zwirl/notebook.py` (`%load_ext zwirl`).
 
 * **Benchmark Script**: `python scripts/benchmark_ml.py --points 100000 --series 10` measures sustained ingestion throughput, `28.0` bytes/point segment overhead, and optional MLflow comparison.
 * **Install Smoke Test**: `python scripts/install_smoke_test.py` verifies `zwirl.init`, `zwirl.log`, `zwirl.health`, and `zwirl --help`.
-* **Release Workflow**: `.github/workflows/release.yml` builds native binaries (`zwirl`, `zwirl-hub`) and platform Python wheels (`manylinux_2_17_x86_64`, `macosx_11_0_x86_64`, `win_amd64`) with bundled binaries, plus `SHA256SUMS` on `v*` tags.
+* **PyPI Packaging**: `sdk/python/pyproject.toml` builds platform Python wheels (`zwirl` + `zwirl-hub` bundled in `zwirl/bin/`) and source distributions (`sdist`) via `python -m build sdk/python`.
