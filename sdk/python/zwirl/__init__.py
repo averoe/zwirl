@@ -3,28 +3,66 @@
 from __future__ import annotations
 
 import atexit
+import base64
 import hashlib
 import json
+import math
 import os
-import queue
+import pickle
+import shutil
+import signal
 import socket
 import sqlite3
 import struct
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 _LOCK = threading.Lock()
 _PREEMPT_CALLBACKS: List[Callable[[], None]] = []
-_METRIC_QUEUE: "queue.Queue[Dict[str, Any]]" = queue.Queue(maxsize=10000)
+_SIGNAL_INSTALLED = False
+_PREV_SIGTERM: Any = None
 _DROPPED_METRICS = 0
 _ACTIVE_RUN_ID: Optional[str] = None
 _ACTIVE_ZWIRL_DIR: Optional[Path] = None
 _SEG_HANDLES: Dict[Path, Any] = {}
 _CREATED_DIRS: set[Path] = set()
 _KEEP_HANDLES_OPEN = False
+_MIRROR_CONFIG: Optional[Dict[str, Any]] = None
+
+
+def _crc32(data: bytes) -> int:
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def _validate_safe_name(name: str, label: str = "name") -> str:
+    if not name or not isinstance(name, str):
+        raise ValueError(f"Invalid {label}: empty")
+    if name in (".", "..") or "/" in name or "\\" in name or ".." in name or "\x00" in name:
+        raise ValueError(f"Unsafe {label}: {name!r}")
+    return name
+
+
+def _encode_series_filename(name: str) -> str:
+    out: List[str] = []
+    for ch in name:
+        if ch.isalnum() or ch in "-_.":
+            out.append(ch)
+        else:
+            for b in ch.encode("utf-8"):
+                out.append(f"%{b:02X}")
+    return "".join(out) or "series"
+
+
+def _default_zwirl_dir(root: Optional[Path] = None) -> Path:
+    env_dir = os.environ.get("ZWIRL_DIR")
+    if env_dir and root is None:
+        return Path(env_dir)
+    base = Path(root) if root else Path.cwd()
+    return base / ".zwirl"
 
 
 def _close_seg_handles() -> None:
@@ -109,7 +147,8 @@ def _send_ipc(endpoint: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]
 
 
 def _write_metric_segment(zwirl_dir: Path, run_id: str, name: str, step: int, value: float) -> None:
-    safe_name = "".join(c if c.isalnum() or c in "-_." else "_" for c in name) or "series"
+    _validate_safe_name(run_id, "run_id")
+    safe_name = _encode_series_filename(name)
     seg_dir = zwirl_dir / "metrics" / run_id
     seg_path = seg_dir / f"{safe_name}.seg"
     ts_ms = int(time.time() * 1000)
@@ -130,17 +169,59 @@ def _write_metric_segment(zwirl_dir: Path, run_id: str, name: str, step: int, va
                     except Exception:
                         pass
                     del _SEG_HANDLES[old_path]
-                fh = open(seg_path, "ab")
+                fh = open(seg_path, "ab", buffering=0)
                 _SEG_HANDLES[seg_path] = fh
             fh.write(rec)
             return
     try:
-        with open(seg_path, "ab") as f:
+        with open(seg_path, "ab", buffering=0) as f:
             f.write(rec)
     except FileNotFoundError:
         seg_dir.mkdir(parents=True, exist_ok=True)
-        with open(seg_path, "ab") as f:
+        with open(seg_path, "ab", buffering=0) as f:
             f.write(rec)
+
+
+def _parse_size_bytes(spec: Optional[str]) -> Optional[int]:
+    if not spec:
+        return None
+    s = spec.strip().upper()
+    units = [("TB", 1024**4), ("GB", 1024**3), ("MB", 1024**2), ("KB", 1024), ("B", 1)]
+    for suf, mult in units:
+        if s.endswith(suf):
+            return int(float(s[: -len(suf)].strip()) * mult)
+    return int(float(s))
+
+
+def _ensure_run_row(zdir: Path, rid: str, name: Optional[str] = None) -> None:
+    _validate_safe_name(rid, "run_id")
+    conn = _open_ml_db(zdir)
+    try:
+        now_ms = int(time.time() * 1000)
+        conn.execute(
+            "INSERT OR IGNORE INTO ml_runs "
+            "(run_id, experiment, name, status, command, working_dir, params_json, env_json, hardware_json, git_json, started_at_ms) "
+            "VALUES (?, 'python', ?, 'open', 'python', ?, '{}', '{}', '{}', '{}', ?)",
+            (rid, name or rid, str(Path.cwd()), now_ms),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _flush_mirror_on_exit() -> None:
+    cfg = _MIRROR_CONFIG
+    if not cfg:
+        return
+    try:
+        from zwirl.notebook import mirror_pack
+
+        mirror_pack(cfg["zdir"], cfg["mirror"], seq=1, budget_bytes=cfg.get("budget_bytes"))
+    except Exception:
+        pass
+
+
+atexit.register(_flush_mirror_on_exit)
 
 
 def init(
@@ -149,11 +230,13 @@ def init(
     mirror: Optional[str] = None,
     budget: Optional[str] = None,
 ) -> Path:
-    """Initializes Zwirl ML Python tracking for the current project."""
-    global _ACTIVE_RUN_ID, _ACTIVE_ZWIRL_DIR
+    """Initializes Zwirl Python tracking for the current project."""
+    global _ACTIVE_RUN_ID, _ACTIVE_ZWIRL_DIR, _MIRROR_CONFIG
     root = Path(project_root) if project_root else Path.cwd()
     zdir = _default_zwirl_dir(root)
     zdir.mkdir(parents=True, exist_ok=True)
+    rid = run_id or os.environ.get("ZWIRL_RUN_ID") or f"run-py-{int(time.time() * 1000)}"
+    _validate_safe_name(rid, "run_id")
     with _LOCK:
         _close_seg_handles_unlocked = list(_SEG_HANDLES.values())
         _SEG_HANDLES.clear()
@@ -165,110 +248,295 @@ def init(
                 pass
         _CREATED_DIRS.clear()
         _ACTIVE_ZWIRL_DIR = zdir
-        _ACTIVE_RUN_ID = run_id or os.environ.get("ZWIRL_RUN_ID") or f"run-py-{int(time.time())}"
+        _ACTIVE_RUN_ID = rid
         if mirror:
+            budget_bytes = _parse_size_bytes(budget)
+            _MIRROR_CONFIG = {"zdir": zdir, "mirror": Path(mirror), "budget_bytes": budget_bytes}
             (zdir / "mirror.json").write_text(
-                json.dumps({"mirror": mirror, "budget": budget}), encoding="utf-8"
+                json.dumps({"mirror": str(mirror), "budget": budget, "budget_bytes": budget_bytes}),
+                encoding="utf-8",
             )
+    _ensure_run_row(zdir, rid)
     return zdir
 
 
-def log(metrics: Dict[str, float], step: int = 0) -> None:
-    """Non-blocking metric logging; never raises into user training code."""
-    global _DROPPED_METRICS
-    try:
-        zdir = _ACTIVE_ZWIRL_DIR or _default_zwirl_dir()
-        rid = _ACTIVE_RUN_ID or os.environ.get("ZWIRL_RUN_ID") or "run-default"
-        for k, v in metrics.items():
-            try:
-                _METRIC_QUEUE.put_nowait({"name": str(k), "step": int(step), "value": float(v)})
-            except queue.Full:
-                _DROPPED_METRICS += 1
-            _write_metric_segment(zdir, rid, str(k), int(step), float(v))
-    except Exception:
-        pass
+def log(metrics: Dict[str, float], step: int = 0, run_id: Optional[str] = None) -> None:
+    """Non-blocking metric logging; invalid individual metrics are skipped without dropping others."""
+    zdir = _ACTIVE_ZWIRL_DIR or _default_zwirl_dir()
+    rid = run_id or _ACTIVE_RUN_ID or os.environ.get("ZWIRL_RUN_ID") or "run-default"
+    _validate_safe_name(rid, "run_id")
+    for k, v in metrics.items():
+        try:
+            fval = float(v)
+        except (TypeError, ValueError):
+            continue
+        try:
+            _write_metric_segment(zdir, rid, str(k), int(step), fval)
+        except Exception:
+            pass
 
 
 def dropped_metrics_count() -> int:
     return _DROPPED_METRICS
 
 
+def _capture_rng_state() -> Dict[str, str]:
+    rng: Dict[str, str] = {}
+    try:
+        import random
+
+        rng["python_b64"] = base64.b64encode(pickle.dumps(random.getstate())).decode("ascii")
+    except Exception:
+        pass
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+
+        rng["numpy_b64"] = base64.b64encode(pickle.dumps(np.random.get_state())).decode("ascii")
+    except Exception:
+        pass
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        rng["torch_b64"] = base64.b64encode(pickle.dumps(torch.get_rng_state())).decode("ascii")
+        if torch.cuda.is_available():
+            rng["cuda_b64"] = base64.b64encode(pickle.dumps(torch.cuda.get_rng_state_all())).decode("ascii")
+    except Exception:
+        pass
+    return rng
+
+
+def _restore_rng_state(rng: Dict[str, Any]) -> None:
+    if not isinstance(rng, dict):
+        return
+    if "python_b64" in rng:
+        try:
+            import random
+
+            random.setstate(pickle.loads(base64.b64decode(rng["python_b64"])))
+        except Exception:
+            pass
+    if "numpy_b64" in rng:
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+
+            np.random.set_state(pickle.loads(base64.b64decode(rng["numpy_b64"])))
+        except Exception:
+            pass
+    if "torch_b64" in rng:
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            torch.set_rng_state(pickle.loads(base64.b64decode(rng["torch_b64"])))
+            if "cuda_b64" in rng and torch.cuda.is_available():
+                torch.cuda.set_rng_state_all(pickle.loads(base64.b64decode(rng["cuda_b64"])))
+        except Exception:
+            pass
+
+
+def _validate_checkpoint_file(file_path: Path) -> None:
+    if not file_path.is_file() or file_path.stat().st_size == 0:
+        raise ValueError(f"Checkpoint file missing or empty: {file_path}")
+    suf = file_path.suffix.lower()
+    if suf == ".safetensors":
+        raw = file_path.read_bytes()
+        if len(raw) < 10:
+            raise ValueError("Invalid safetensors file: too short")
+        hdr_len = struct.unpack("<Q", raw[:8])[0]
+        if hdr_len == 0 or 8 + hdr_len > len(raw):
+            raise ValueError("Invalid safetensors header length")
+        json.loads(raw[8 : 8 + hdr_len].decode("utf-8"))
+    elif suf in (".pt", ".pth", ".ckpt"):
+        raw = file_path.read_bytes()
+        if b"PK\x05\x06" not in raw[-65557:]:
+            raise ValueError("Invalid PyTorch checkpoint: missing ZIP EOCD")
+
+
+def _register_checkpoint_db(zdir: Path, rid: str, step: int, dest: Path, fmt: str = "generic") -> None:
+    raw = dest.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    conn = _open_ml_db(zdir)
+    try:
+        ckpt_id = f"ckpt-{rid}-{step}-{digest[:8]}"
+        conn.execute(
+            "INSERT OR REPLACE INTO ml_checkpoints (id, run_id, step, path, hash, format, size_bytes, pinned, metric_value) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0.0)",
+            (ckpt_id, rid, int(step), str(dest), digest, fmt, len(raw)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=".tmp-", suffix=".zwirl")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, dest)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
 def save_state(
-    step: int,
+    step_or_state: Any = 0,
     model: Any = None,
     optimizer: Any = None,
     scheduler: Any = None,
     extra: Optional[Dict[str, Any]] = None,
     path: Optional[str] = None,
-) -> Optional[Path]:
-    """Atomically writes training state (temp -> flush -> rename) for exact resume."""
-    try:
-        zdir = _ACTIVE_ZWIRL_DIR or _default_zwirl_dir()
-        rid = _ACTIVE_RUN_ID or os.environ.get("ZWIRL_RUN_ID") or "run-default"
-        ckpt_dir = zdir / "checkpoints" / rid
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        dest = Path(path) if path else ckpt_dir / f"step-{step}.zwirlstate"
+    step: Optional[int] = None,
+) -> Path:
+    """Atomically writes training state (temp -> flush -> rename) and registers checkpoint in ml.db."""
+    if isinstance(step_or_state, dict):
+        actual_step = int(step if step is not None else 0)
+        state_dict_payload: Optional[Dict[str, Any]] = step_or_state
+    else:
+        actual_step = int(step if step is not None else step_or_state)
+        state_dict_payload = None
 
-        rng_state: Dict[str, Any] = {}
-        try:
-            import random
+    zdir = _ACTIVE_ZWIRL_DIR or _default_zwirl_dir()
+    rid = _ACTIVE_RUN_ID or os.environ.get("ZWIRL_RUN_ID") or "run-default"
+    _validate_safe_name(rid, "run_id")
+    _ensure_run_row(zdir, rid)
+    ckpt_dir = zdir / "checkpoints" / rid
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    dest = Path(path) if path else ckpt_dir / f"step-{actual_step}.zwirlstate"
 
-            rng_state["python"] = repr(random.getstate())
-        except Exception:
-            pass
+    rng_state = _capture_rng_state()
 
-        payload = {
-            "schema": 1,
+    def _has_torch_tensors(obj: Any) -> bool:
+        if obj is None:
+            return False
+        if hasattr(obj, "state_dict"):
+            return True
+        if isinstance(obj, dict):
+            return any(type(v).__module__.startswith("torch") for v in obj.values())
+        return type(obj).__module__.startswith("torch")
+
+    use_torch = (
+        _has_torch_tensors(model)
+        or _has_torch_tensors(optimizer)
+        or _has_torch_tensors(scheduler)
+        or _has_torch_tensors(state_dict_payload)
+    )
+
+    if use_torch:
+        import torch  # type: ignore[import-not-found]
+
+        pt_dest = dest.with_suffix(".pt") if dest.suffix == ".zwirlstate" else dest
+        pt_payload = {
+            "schema": 2,
             "run_id": rid,
-            "step": int(step),
+            "step": actual_step,
+            "state": state_dict_payload,
             "model": model.state_dict() if hasattr(model, "state_dict") else model,
             "optimizer": optimizer.state_dict() if hasattr(optimizer, "state_dict") else optimizer,
             "scheduler": scheduler.state_dict() if hasattr(scheduler, "state_dict") else scheduler,
             "rng": rng_state,
             "extra": extra or {},
         }
-
-        fd, tmp_name = tempfile.mkstemp(dir=str(ckpt_dir), prefix=".tmp-", suffix=".state")
+        fd, tmp_name = tempfile.mkstemp(dir=str(ckpt_dir), prefix=".tmp-", suffix=".pt")
+        os.close(fd)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, default=str)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_name, dest)
+            torch.save(pt_payload, tmp_name)
+            os.replace(tmp_name, pt_dest)
+            # Verify round-trip readability
+            _ = torch.load(pt_dest, map_location="cpu", weights_only=False)
         except Exception:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
             raise
+        _register_checkpoint_db(zdir, rid, actual_step, pt_dest, fmt="pytorch_zip")
+        latest_bytes = json.dumps({"step": actual_step, "path": str(pt_dest), "format": "pt"}).encode("utf-8")
+        _atomic_write_bytes(ckpt_dir / "latest.json", latest_bytes)
+        return pt_dest
 
-        (ckpt_dir / "latest.json").write_text(
-            json.dumps({"step": int(step), "path": str(dest)}), encoding="utf-8"
-        )
-        return dest
-    except Exception:
+    payload = {
+        "schema": 1,
+        "run_id": rid,
+        "step": actual_step,
+        "state": state_dict_payload,
+        "model": model,
+        "optimizer": optimizer,
+        "scheduler": scheduler,
+        "rng": rng_state,
+        "extra": extra or {},
+    }
+    _atomic_write_bytes(dest, json.dumps(payload).encode("utf-8"))
+    _register_checkpoint_db(zdir, rid, actual_step, dest, fmt="generic")
+    latest_bytes = json.dumps({"step": actual_step, "path": str(dest), "format": "json"}).encode("utf-8")
+    _atomic_write_bytes(ckpt_dir / "latest.json", latest_bytes)
+    return dest
+
+
+def resume(run_id: Optional[str] = None, restore_rng: bool = True) -> Optional[Dict[str, Any]]:
+    """Loads the latest valid saved state (falling back across older states if latest.json is torn)."""
+    zdir = _ACTIVE_ZWIRL_DIR or _default_zwirl_dir()
+    rid = run_id or _ACTIVE_RUN_ID or os.environ.get("ZWIRL_RUN_ID") or "run-default"
+    _validate_safe_name(rid, "run_id")
+    ckpt_dir = zdir / "checkpoints" / rid
+    if not ckpt_dir.exists():
         return None
 
+    candidates: List[Path] = []
+    latest = ckpt_dir / "latest.json"
+    if latest.exists():
+        try:
+            info = json.loads(latest.read_text(encoding="utf-8"))
+            candidates.append(Path(info["path"]))
+        except Exception:
+            pass
 
-def resume(run_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Loads the latest valid saved state for exact resume, or None on a fresh run."""
-    try:
-        zdir = _ACTIVE_ZWIRL_DIR or _default_zwirl_dir()
-        rid = run_id or _ACTIVE_RUN_ID or os.environ.get("ZWIRL_RUN_ID") or "run-default"
-        latest = zdir / "checkpoints" / rid / "latest.json"
-        if not latest.exists():
-            return None
-        info = json.loads(latest.read_text(encoding="utf-8"))
-        state_path = Path(info["path"])
+    fallback = sorted(
+        list(ckpt_dir.glob("step-*.pt")) + list(ckpt_dir.glob("step-*.zwirlstate")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for fp in fallback:
+        if fp not in candidates:
+            candidates.append(fp)
+
+    for state_path in candidates:
         if not state_path.exists():
-            return None
-        return json.loads(state_path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+            continue
+        try:
+            if state_path.suffix == ".pt":
+                import torch  # type: ignore[import-not-found]
+
+                loaded = torch.load(state_path, map_location="cpu", weights_only=False)
+            else:
+                loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and restore_rng and "rng" in loaded:
+                _restore_rng_state(loaded["rng"])
+            return loaded
+        except Exception:
+            continue
+    return None
 
 
 def on_preempt(callback: Callable[[], None]) -> None:
-    """Registers a callback invoked on preemption/termination signal."""
+    """Registers a callback invoked on SIGTERM preemption, chaining any previous handler."""
+    global _SIGNAL_INSTALLED, _PREV_SIGTERM
     with _LOCK:
         _PREEMPT_CALLBACKS.append(callback)
+        if not _SIGNAL_INSTALLED:
+            _PREV_SIGTERM = signal.getsignal(signal.SIGTERM)
+
+            def _handler(signum: int, frame: Any) -> None:
+                _trigger_preempt()
+                if callable(_PREV_SIGTERM):
+                    _PREV_SIGTERM(signum, frame)
+
+            try:
+                signal.signal(signal.SIGTERM, _handler)
+                _SIGNAL_INSTALLED = True
+            except Exception:
+                pass
 
 
 def _trigger_preempt() -> None:
@@ -280,8 +548,10 @@ def _trigger_preempt() -> None:
 
 
 def log_text(text: str, name: str) -> Path:
+    _validate_safe_name(name, "name")
     zdir = _ACTIVE_ZWIRL_DIR or _default_zwirl_dir()
     rid = _ACTIVE_RUN_ID or "run-default"
+    _validate_safe_name(rid, "run_id")
     art_dir = zdir / "artifacts" / rid
     art_dir.mkdir(parents=True, exist_ok=True)
     out = art_dir / f"{name}.txt"
@@ -290,8 +560,10 @@ def log_text(text: str, name: str) -> Path:
 
 
 def log_json(data: Dict[str, Any], name: str) -> Path:
+    _validate_safe_name(name, "name")
     zdir = _ACTIVE_ZWIRL_DIR or _default_zwirl_dir()
     rid = _ACTIVE_RUN_ID or "run-default"
+    _validate_safe_name(rid, "run_id")
     art_dir = zdir / "artifacts" / rid
     art_dir.mkdir(parents=True, exist_ok=True)
     out = art_dir / f"{name}.json"
@@ -351,8 +623,10 @@ def log_table(
     zwirl_dir: Optional[Path] = None,
     run_id: Optional[str] = None,
 ) -> Path:
+    _validate_safe_name(name, "table name")
     zdir = Path(zwirl_dir) if zwirl_dir else (_ACTIVE_ZWIRL_DIR or _default_zwirl_dir())
     rid = run_id or _ACTIVE_RUN_ID or "run-default"
+    _validate_safe_name(rid, "run_id")
     tbl_dir = zdir / "tables" / rid
     tbl_dir.mkdir(parents=True, exist_ok=True)
     out = tbl_dir / f"{name}.jsonl"
@@ -372,16 +646,17 @@ def log_table(
 
 
 def join_tables(table_a: Table, table_b: Table, on: str) -> Table:
-    """Inner-joins two in-memory Zwirl Tables on column `on`."""
+    """Inner-joins two in-memory Zwirl Tables on column `on`, preserving duplicate matches."""
     idx_a = table_a.columns.index(on)
     idx_b = table_b.columns.index(on)
-    b_map = {r[idx_b]: r for r in table_b.rows}
+    b_map: Dict[Any, List[List[Any]]] = {}
+    for r in table_b.rows:
+        b_map.setdefault(r[idx_b], []).append(r)
     out_cols = list(table_a.columns) + [c for i, c in enumerate(table_b.columns) if i != idx_b]
     out = Table(out_cols)
     for ra in table_a.rows:
         key = ra[idx_a]
-        if key in b_map:
-            rb = b_map[key]
+        for rb in b_map.get(key, []):
             out.add(*(list(ra) + [v for i, v in enumerate(rb) if i != idx_b]))
     return out
 
@@ -392,6 +667,39 @@ def _open_ml_db(zdir: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.executescript(
         """
+        CREATE TABLE IF NOT EXISTS ml_runs (
+            run_id TEXT PRIMARY KEY,
+            experiment TEXT NOT NULL DEFAULT 'default',
+            name TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open',
+            command TEXT NOT NULL DEFAULT '',
+            working_dir TEXT NOT NULL DEFAULT '',
+            code_snapshot TEXT,
+            final_seal TEXT,
+            params_json TEXT NOT NULL DEFAULT '{}',
+            env_json TEXT NOT NULL DEFAULT '{}',
+            hardware_json TEXT NOT NULL DEFAULT '{}',
+            git_json TEXT NOT NULL DEFAULT '{}',
+            notes TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            stdout_hash TEXT,
+            stderr_hash TEXT,
+            exit_code INTEGER NOT NULL DEFAULT 0,
+            started_at_ms INTEGER NOT NULL DEFAULT 0,
+            finished_at_ms INTEGER NOT NULL DEFAULT 0,
+            dropped_metrics INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS ml_checkpoints (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            step INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            hash TEXT NOT NULL,
+            format TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            metric_value REAL NOT NULL DEFAULT 0.0
+        );
         CREATE TABLE IF NOT EXISTS ml_artifacts (
             name TEXT NOT NULL,
             version INTEGER NOT NULL,
@@ -447,6 +755,8 @@ def log_artifact(
     src = Path(path)
     if not src.exists():
         raise FileNotFoundError(f"Artifact path not found: {src}")
+    if kind == "checkpoint" and src.is_file():
+        _validate_checkpoint_file(src)
     zdir = Path(zwirl_dir) if zwirl_dir else (_ACTIVE_ZWIRL_DIR or _default_zwirl_dir())
     rid = run_id or _ACTIVE_RUN_ID or "run-default"
     art_name = name or src.name
@@ -576,11 +886,18 @@ def log_histogram(
     step: int = 0,
     zwirl_dir: Optional[Path] = None,
     run_id: Optional[str] = None,
-) -> None:
-    """Computes and logs binned histogram counts without requiring numpy."""
-    vals = [float(v) for v in values]
+) -> Dict[str, Any]:
+    """Computes and logs binned histogram counts, filtering out non-finite values."""
+    vals: List[float] = []
+    non_finite = 0
+    for v in values:
+        fv = float(v)
+        if math.isfinite(fv):
+            vals.append(fv)
+        else:
+            non_finite += 1
     if not vals or bins <= 0:
-        return
+        return {"logged": False, "non_finite": non_finite}
     lo, hi = min(vals), max(vals)
     if lo == hi:
         hi = lo + 1.0
@@ -606,6 +923,7 @@ def log_histogram(
         conn.commit()
     finally:
         conn.close()
+    return {"logged": True, "non_finite": non_finite, "bins": bins}
 
 
 def log_confusion_matrix(
@@ -684,15 +1002,29 @@ def health(zwirl_dir: Optional[Path] = None, fix: bool = False) -> Dict[str, Any
         metrics_dir = zdir / "metrics"
         if metrics_dir.exists():
             for seg in metrics_dir.rglob("*.seg"):
-                size = seg.stat().st_size
-                rem = size % 28
-                if rem != 0:
+                data = seg.read_bytes()
+                valid_end = 0
+                corrupt_offset: Optional[int] = None
+                n_recs = len(data) // 28
+                for i in range(n_recs):
+                    off = i * 28
+                    rec_hdr = data[off : off + 24]
+                    expected_crc = _crc32(rec_hdr)
+                    actual_crc = struct.unpack("<I", data[off + 24 : off + 28])[0]
+                    if expected_crc != actual_crc:
+                        corrupt_offset = off
+                        break
+                    valid_end = off + 28
+                if corrupt_offset is not None or (len(data) % 28) != 0:
                     if fix:
+                        shutil.copy2(seg, seg.with_suffix(".seg.bak"))
                         with open(seg, "r+b") as f:
-                            f.truncate(size - rem)
+                            f.truncate(valid_end)
                         repaired_segments += 1
                     else:
-                        warnings.append(f"Torn segment tail: {seg.name} ({rem} bytes)")
+                        warnings.append(
+                            f"Corrupt or torn segment: {seg.name} (valid={valid_end}/{len(data)} bytes)"
+                        )
 
     return {
         "healthy": len(warnings) == 0,

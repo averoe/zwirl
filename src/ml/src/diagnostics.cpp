@@ -82,6 +82,15 @@ core::Result<std::vector<RunDiagnostic>> DiagnosticsEngine::analyze_and_store(
     auto series_res = mgr.metrics().list_series(run_id);
     if (series_res.ok()) {
         for (const auto& s : series_res.value()) {
+            if (alerts != nullptr) {
+                AlertEvalContext mctx;
+                mctx.run_id = run_id;
+                mctx.status = std::string(to_string(run.status));
+                mctx.metric_key = s.name;
+                mctx.metric_value = s.last_val;
+                mctx.has_metric = true;
+                (void)alerts->evaluate_and_enqueue(mctx);
+            }
             auto pts_res = mgr.metrics().read_series(run_id, s.name);
             if (!pts_res.ok()) continue;
             const auto& pts = pts_res.value();
@@ -182,6 +191,22 @@ core::Result<std::vector<RunDiagnostic>> DiagnosticsEngine::analyze_and_store(
             actx.diagnostic_severity = f.severity;
             (void)alerts->evaluate_and_enqueue(actx);
         }
+    }
+
+    if (alerts != nullptr) {
+        (void)alerts->deliver_pending(
+            [](const AlertEvent& ev, std::string& err) -> bool {
+                if (ev.sink == AlertSink::Desktop) {
+                    return true;
+                }
+                if (ev.sink == AlertSink::Command && !ev.target_ref.empty()) {
+                    const int rc = std::system(ev.target_ref.c_str());
+                    if (rc != 0) err = "command exited with " + std::to_string(rc);
+                    return rc == 0;
+                }
+                err = "offline: remote sink delivery deferred";
+                return false;
+            });
     }
 
     return findings;

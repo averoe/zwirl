@@ -159,8 +159,9 @@ core::Result<SyncResult> SyncEngine::sync_workspace(
     if (!dh_res) return dh_res.error();
 
     // 4. Compare-and-swap workspace_head
+    std::optional<core::Blake3Hash> expected_head = ws.synced_head;
     for (int attempt = 0; attempt < 4; ++attempt) {
-        auto cas_res = hub.move_workspace_head(ws.id, ws.synced_head, *ws.local_head);
+        auto cas_res = hub.move_workspace_head(ws.id, expected_head, *ws.local_head);
         if (!cas_res) return cas_res.error();
 
         if (cas_res.value().moved) {
@@ -175,6 +176,8 @@ core::Result<SyncResult> SyncEngine::sync_workspace(
         // Workspace head moved remotely -> download remote head and 3-way merge
         const auto remote_head = cas_res.value().current_head;
         if (!remote_head.has_value()) {
+            // New or empty hub: initialize workspace head on first push.
+            expected_head = std::nullopt;
             continue;
         }
 

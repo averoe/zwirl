@@ -57,48 +57,65 @@ def _safe_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
 def _hook_seeds() -> bool:
     import random
 
-    orig_seed = random.seed
+    if not getattr(random.seed, "_zwirl_hooked", False):
+        orig_seed = random.seed
 
-    @functools.wraps(orig_seed)
-    def _wrapped_seed(a: Any = None, version: int = 2) -> Any:
-        _safe_call(lambda: _RECORDED_SEEDS.append({"library": "python", "seed": a}))
-        return orig_seed(a, version=version)
+        @functools.wraps(orig_seed)
+        def _wrapped_seed(a: Any = None, version: int = 2) -> Any:
+            _safe_call(lambda: _RECORDED_SEEDS.append({"library": "python", "seed": a}))
+            return orig_seed(a, version=version)
 
-    random.seed = _wrapped_seed  # type: ignore[assignment]
+        _wrapped_seed._zwirl_hooked = True  # type: ignore[attr-defined]
+        random.seed = _wrapped_seed  # type: ignore[assignment]
 
     try:
         import numpy as np  # type: ignore[import-not-found]
 
-        orig_np_seed = np.random.seed
+        if not getattr(np.random.seed, "_zwirl_hooked", False):
+            orig_np_seed = np.random.seed
 
-        @functools.wraps(orig_np_seed)
-        def _wrapped_np_seed(seed: Any = None) -> Any:
-            _safe_call(lambda: _RECORDED_SEEDS.append({"library": "numpy", "seed": seed}))
-            return orig_np_seed(seed)
+            @functools.wraps(orig_np_seed)
+            def _wrapped_np_seed(seed: Any = None) -> Any:
+                _safe_call(lambda: _RECORDED_SEEDS.append({"library": "numpy", "seed": seed}))
+                return orig_np_seed(seed)
 
-        np.random.seed = _wrapped_np_seed
+            _wrapped_np_seed._zwirl_hooked = True  # type: ignore[attr-defined]
+            np.random.seed = _wrapped_np_seed
     except ImportError:
         pass
 
     try:
         import torch  # type: ignore[import-not-found]
 
-        orig_torch_seed = torch.manual_seed
+        if not getattr(torch.manual_seed, "_zwirl_hooked", False):
+            orig_torch_seed = torch.manual_seed
 
-        @functools.wraps(orig_torch_seed)
-        def _wrapped_torch_seed(seed: Any) -> Any:
-            _safe_call(lambda: _RECORDED_SEEDS.append({"library": "torch", "seed": seed}))
-            return orig_torch_seed(seed)
+            @functools.wraps(orig_torch_seed)
+            def _wrapped_torch_seed(seed: Any) -> Any:
+                _safe_call(lambda: _RECORDED_SEEDS.append({"library": "torch", "seed": seed}))
+                return orig_torch_seed(seed)
 
-        torch.manual_seed = _wrapped_torch_seed
+            _wrapped_torch_seed._zwirl_hooked = True  # type: ignore[attr-defined]
+            torch.manual_seed = _wrapped_torch_seed
     except ImportError:
         pass
 
     return True
 
 
+def _is_sensitive_arg(name: str) -> bool:
+    low = name.lower()
+    return any(
+        tok in low
+        for tok in ("key", "token", "secret", "password", "passwd", "auth", "credential")
+    )
+
+
 def _hook_argparse() -> bool:
     import argparse
+
+    if getattr(argparse.ArgumentParser.parse_args, "_zwirl_hooked", False):
+        return True
 
     orig_parse = argparse.ArgumentParser.parse_args
 
@@ -108,12 +125,17 @@ def _hook_argparse() -> bool:
         def _record() -> None:
             from zwirl import log_json
 
-            _RECORDED_ARGS.update(vars(ns))
+            sanitized = {
+                k: ("***REDACTED***" if _is_sensitive_arg(k) else v)
+                for k, v in vars(ns).items()
+            }
+            _RECORDED_ARGS.update(sanitized)
             log_json(dict(_RECORDED_ARGS), "parsed_args")
 
         _safe_call(_record)
         return ns
 
+    _wrapped_parse._zwirl_hooked = True  # type: ignore[attr-defined]
     argparse.ArgumentParser.parse_args = _wrapped_parse  # type: ignore[method-assign]
     return True
 
@@ -135,7 +157,12 @@ def hook_lightning_module(pl_module: Any) -> bool:
 
                 callbacks = getattr(self, "callbacks", None)
                 if isinstance(callbacks, list):
-                    class _ZwirlLightningCb:
+                    cb_mod = getattr(pl_module, "callbacks", None)
+                    BaseCb = getattr(pl_module, "Callback", None) or (
+                        getattr(cb_mod, "Callback", object) if cb_mod else object
+                    )
+
+                    class _ZwirlLightningCb(BaseCb):  # type: ignore[misc,valid-type]
                         def on_train_batch_end(self, trainer: Any, pl_mod: Any, outputs: Any, batch: Any, batch_idx: int) -> None:
                             metrics = getattr(trainer, "callback_metrics", {})
                             numeric = {k: float(v) for k, v in metrics.items() if isinstance(v, (int, float))}
@@ -169,7 +196,9 @@ def hook_huggingface_module(tf_module: Any) -> bool:
             def _attach() -> None:
                 from zwirl import log
 
-                class _ZwirlHFCb:
+                BaseHFCb = getattr(tf_module, "TrainerCallback", object)
+
+                class _ZwirlHFCb(BaseHFCb):  # type: ignore[misc,valid-type]
                     def on_log(self, _args: Any, state: Any, _control: Any, logs: Optional[Dict[str, Any]] = None, **kw: Any) -> None:
                         if logs:
                             numeric = {k: float(v) for k, v in logs.items() if isinstance(v, (int, float))}
@@ -228,35 +257,44 @@ def hook_keras_module(keras_module: Any) -> bool:
 
 
 def hook_sklearn_module(base_module: Any) -> bool:
-    """Wraps scikit-learn estimator fit to log params and fit time."""
+    """Wraps concrete scikit-learn estimator fit methods to log params and fit time."""
     try:
         BaseEstimator = getattr(base_module, "BaseEstimator", None)
-        if BaseEstimator is None or getattr(BaseEstimator, "_zwirl_hooked", False):
-            return BaseEstimator is not None
+        if BaseEstimator is None:
+            return False
 
-        orig_fit = BaseEstimator.fit
+        def _wrap_cls(cls: Any) -> int:
+            wrapped = 0
+            if "fit" in getattr(cls, "__dict__", {}) and not getattr(cls.fit, "_zwirl_hooked", False):
+                orig_fit = cls.fit
 
-        @functools.wraps(orig_fit)
-        def _wrapped_fit(self: Any, *args: Any, **kwargs: Any) -> Any:
-            t0 = time.monotonic()
-            result = orig_fit(self, *args, **kwargs)
-            dt = time.monotonic() - t0
+                @functools.wraps(orig_fit)
+                def _wrapped_fit(self: Any, *args: Any, **kwargs: Any) -> Any:
+                    t0 = time.monotonic()
+                    result = orig_fit(self, *args, **kwargs)
+                    dt = time.monotonic() - t0
 
-            def _record() -> None:
-                from zwirl import log, log_json
+                    def _record() -> None:
+                        from zwirl import log, log_json
 
-                params = self.get_params() if hasattr(self, "get_params") else {}
-                log_json(
-                    {"estimator": type(self).__name__, "params": params, "fit_time_s": dt},
-                    f"sklearn_{type(self).__name__}",
-                )
-                log({"sklearn/fit_time_s": dt}, step=1)
+                        params = self.get_params() if hasattr(self, "get_params") else {}
+                        log_json(
+                            {"estimator": type(self).__name__, "params": params, "fit_time_s": dt},
+                            f"sklearn_{type(self).__name__}",
+                        )
+                        log({"sklearn/fit_time_s": dt}, step=1)
 
-            _safe_call(_record)
-            return result
+                    _safe_call(_record)
+                    return result
 
-        BaseEstimator.fit = _wrapped_fit
-        BaseEstimator._zwirl_hooked = True
+                _wrapped_fit._zwirl_hooked = True  # type: ignore[attr-defined]
+                cls.fit = _wrapped_fit
+                wrapped += 1
+            for sub in cls.__subclasses__():
+                wrapped += _wrap_cls(sub)
+            return wrapped
+
+        _wrap_cls(BaseEstimator)
         return True
     except Exception as exc:
         _HOOK_ERRORS.append(f"sklearn: {exc}")

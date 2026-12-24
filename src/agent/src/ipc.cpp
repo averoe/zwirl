@@ -39,6 +39,26 @@ std::string default_ipc_endpoint(const std::filesystem::path& project_root) {
 #endif
 }
 
+namespace {
+
+#ifndef _WIN32
+bool write_all_fd(int fd, std::string_view data) noexcept {
+    std::size_t off = 0;
+    while (off < data.size()) {
+        const ssize_t w = ::write(fd, data.data() + off, data.size() - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        off += static_cast<std::size_t>(w);
+    }
+    return true;
+}
+#endif
+
+}  // namespace
+
 struct IpcServer::Impl {
     std::string endpoint;
     RequestHandler handler;
@@ -129,7 +149,7 @@ struct IpcServer::Impl {
             }
             std::string resp = handler ? handler(req) : "{}";
             resp.push_back('\n');
-            (void)::write(client_fd, resp.data(), resp.size());
+            (void)write_all_fd(client_fd, resp);
             (void)::close(client_fd);
         }
 #endif
@@ -256,7 +276,10 @@ core::Result<std::string> IpcClient::call(
         ::close(fd);
         return core::make_error(core::ErrorCode::NotFound, "Agent IPC socket unavailable");
     }
-    (void)::write(fd, payload.data(), payload.size());
+    if (!write_all_fd(fd, payload)) {
+        ::close(fd);
+        return core::make_error(core::ErrorCode::IoError, "Failed to write IPC request");
+    }
     std::string resp;
     char buf[4096];
     ssize_t n = 0;

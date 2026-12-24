@@ -184,6 +184,26 @@ core::Result<AlertRule> AlertManager::add_rule(const AlertRule& rule) {
     if (db_ == nullptr) {
         return core::make_error(core::ErrorCode::InvalidArgument, "AlertManager not open");
     }
+    {
+        std::string cond = trim(rule.condition);
+        const std::vector<std::string> ops = {"==", "!=", ">=", "<=", ">", "<"};
+        bool valid_cond = false;
+        for (const auto& op : ops) {
+            auto pos = cond.find(op);
+            if (pos != std::string::npos) {
+                std::string lhs = trim(cond.substr(0, pos));
+                std::string rhs = trim(cond.substr(pos + op.size()));
+                if (!lhs.empty() && !rhs.empty()) {
+                    valid_cond = true;
+                }
+                break;
+            }
+        }
+        if (!valid_cond) {
+            return core::make_error(core::ErrorCode::InvalidArgument,
+                                    "Invalid alert condition: '" + rule.condition + "'");
+        }
+    }
     AlertRule saved = rule;
     if (saved.rule_id.empty()) {
         saved.rule_id = "rule-" + std::to_string(now_ms());

@@ -73,7 +73,14 @@ std::string html_escape(const std::string& s) {
     return out;
 }
 
-std::string csv_escape(const std::string& s) {
+std::string csv_escape(const std::string& raw) {
+    std::string s = raw;
+    if (!s.empty() && (s[0] == '=' || s[0] == '+' || s[0] == '-' || s[0] == '@')) {
+        double dummy = 0.0;
+        if (!(s[0] == '-' && try_parse_double(s, dummy))) {
+            s.insert(s.begin(), '\'');
+        }
+    }
     bool needs_quote = s.find_first_of(",\"\r\n") != std::string::npos;
     if (!needs_quote) {
         return s;

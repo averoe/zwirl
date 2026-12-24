@@ -105,6 +105,30 @@ core::Result<void> SweepController::create_sweep(const std::string& sweep_id,
     if (db_ == nullptr) {
         return core::make_error(core::ErrorCode::InvalidArgument, "SweepController not open");
     }
+    if (direction != "min" && direction != "max") {
+        return core::make_error(core::ErrorCode::InvalidArgument,
+                                "Invalid sweep direction (expected 'min' or 'max'): " + direction);
+    }
+    for (const auto& p : space) {
+        if (p.name.empty()) {
+            return core::make_error(core::ErrorCode::InvalidArgument,
+                                    "Sweep parameter missing 'name'");
+        }
+        if (p.type == "categorical") {
+            if (p.choices.empty()) {
+                return core::make_error(core::ErrorCode::InvalidArgument,
+                                        "Categorical parameter '" + p.name + "' has empty choices");
+            }
+        } else if (p.type == "float" || p.type == "int") {
+            if (p.low > p.high) {
+                return core::make_error(core::ErrorCode::InvalidArgument,
+                                        "Parameter '" + p.name + "' has low > high");
+            }
+        } else {
+            return core::make_error(core::ErrorCode::InvalidArgument,
+                                    "Unknown parameter type '" + p.type + "' for '" + p.name + "'");
+        }
+    }
     nlohmann::json sj = nlohmann::json::array();
     for (const auto& p : space) {
         sj.push_back({{"name", p.name},

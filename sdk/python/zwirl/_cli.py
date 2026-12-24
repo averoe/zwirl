@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -20,10 +19,6 @@ def _find_binary(name: str) -> Optional[Path]:
             if not (mode & stat.S_IXUSR):
                 bundled.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         return bundled
-
-    on_path = shutil.which(exe_name) or shutil.which(name)
-    if on_path:
-        return Path(on_path)
     return None
 
 
@@ -31,8 +26,8 @@ def _run_binary(name: str, args: List[str]) -> int:
     binary = _find_binary(name)
     if binary is None:
         sys.stderr.write(
-            f"Error: native '{name}' binary not found in package or PATH. "
-            "Install a platform wheel from PyPI/GitHub Releases or build from source.\n"
+            f"Error: native '{name}' binary is not bundled for this platform ({sys.platform}). "
+            "Use the Python SDK (`import zwirl`) or build the C++ engine from source.\n"
         )
         return 1
     proc = subprocess.run([str(binary), *args], check=False)

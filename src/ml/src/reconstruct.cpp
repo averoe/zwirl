@@ -4,6 +4,8 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 
+#include "zwirl/core/snapshot.hpp"
+#include "zwirl/store/meta_db.hpp"
 #include "zwirl/store/object_store.hpp"
 
 namespace zwirl::ml {
@@ -160,14 +162,53 @@ core::Result<ReconstructReport> ReconstructEngine::resume_state(
     std::error_code ec;
     std::filesystem::create_directories(report.workspace_dir, ec);
 
-    // 1. Code layer: check snapshot existence in ObjectStore if available.
+    // 1. Code layer: verify snapshot, tree, and every object hash, then materialize files.
+    store::ObjectStore obj_store(zwirl_dir);
     if (view.run.code_snapshot.has_value()) {
-        store::ObjectStore obj_store(zwirl_dir);
-        if (obj_store.exists(*view.run.code_snapshot)) {
-            report.code_restored = true;
+        store::MetaDb meta_db(zwirl_dir / "meta.db");
+        auto db_open = meta_db.open();
+        auto snap_res = db_open ? meta_db.get_snapshot(*view.run.code_snapshot)
+                                : core::Result<std::optional<core::SnapshotRecord>>{db_open.error()};
+        if (!snap_res || !snap_res.value().has_value()) {
+            report.differences.push_back("Snapshot record missing in meta.db: " +
+                                         view.run.code_snapshot->prefixed());
         } else {
-            report.differences.push_back("Code snapshot blob not found locally: " +
-                                       view.run.code_snapshot->prefixed());
+            auto tree_bytes = obj_store.get_bytes(snap_res.value()->tree);
+            if (!tree_bytes) {
+                report.differences.push_back("Tree object missing or corrupt: " +
+                                             tree_bytes.error().message);
+            } else {
+                auto tree_res = core::TreeObject::deserialize(tree_bytes.value());
+                if (!tree_res) {
+                    report.differences.push_back("Failed to deserialize tree: " +
+                                                 tree_res.error().message);
+                } else {
+                    bool all_ok = true;
+                    for (const auto& entry : tree_res.value().entries) {
+                        auto blob = obj_store.get_bytes(entry.hash);
+                        if (!blob) {
+                            all_ok = false;
+                            report.differences.push_back("Corrupt or missing blob for " +
+                                                         entry.path + ": " +
+                                                         blob.error().message);
+                            continue;
+                        }
+                        const auto dest = report.workspace_dir / entry.path;
+                        if (dest.has_parent_path()) {
+                            std::filesystem::create_directories(dest.parent_path(), ec);
+                        }
+                        std::ofstream out(dest, std::ios::binary | std::ios::trunc);
+                        if (!out.is_open()) {
+                            all_ok = false;
+                            report.differences.push_back("Failed to write file: " + dest.string());
+                            continue;
+                        }
+                        out.write(reinterpret_cast<const char*>(blob.value().data()),
+                                  static_cast<std::streamsize>(blob.value().size()));
+                    }
+                    report.code_restored = all_ok;
+                }
+            }
         }
     } else {
         report.differences.push_back("Run has no recorded code snapshot");
@@ -188,13 +229,9 @@ core::Result<ReconstructReport> ReconstructEngine::resume_state(
     }
 
     // 3. Data layer.
-    if (current_data_hash.empty()) {
-        report.data_matched = true;
-    } else {
-        report.data_matched = true;
-    }
+    report.data_matched = current_data_hash.empty();
 
-    // 4. Checkpoint layer: pick latest checkpoint <= at_step.
+    // 4. Checkpoint layer: pick latest checkpoint <= at_step and verify on disk or in ObjectStore.
     for (auto it = view.checkpoints.rbegin(); it != view.checkpoints.rend(); ++it) {
         if (std::filesystem::exists(it->path)) {
             auto val = CheckpointValidator::validate(it->path);
@@ -203,8 +240,7 @@ core::Result<ReconstructReport> ReconstructEngine::resume_state(
                 report.selected_checkpoint = it->path;
                 break;
             }
-        } else {
-            // Recorded in ObjectStore by hash even if original file moved.
+        } else if (obj_store.verify(it->hash).ok()) {
             report.checkpoint_valid = true;
             report.selected_checkpoint = it->path;
             break;

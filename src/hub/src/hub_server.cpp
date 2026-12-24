@@ -62,7 +62,7 @@ std::string make_http_response(int status,
                                std::string_view body) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
+        << "Access-Control-Allow-Origin: http://127.0.0.1\r\n"
         << "Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS\r\n"
         << "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
         << "Content-Type: " << content_type << "\r\n"
@@ -526,6 +526,16 @@ HubServer::~HubServer() {
 
 core::Result<void> HubServer::start() {
     if (impl_->running.load(std::memory_order_acquire)) return core::ok();
+
+    const bool is_loopback = (impl_->config.bind_host == "127.0.0.1" ||
+                              impl_->config.bind_host == "::1" ||
+                              impl_->config.bind_host == "localhost");
+    if (!is_loopback && impl_->config.auth_token.empty()) {
+        return core::make_error(
+            core::ErrorCode::PermissionDenied,
+            "Refusing to bind non-loopback address '" + impl_->config.bind_host +
+                "' without an auth token (--token)");
+    }
 
     auto init_res = impl_->backend.init();
     if (!init_res) return init_res;

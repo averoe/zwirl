@@ -247,6 +247,9 @@ core::Result<void> JobQueue::cancel_job(const std::string& job_id) {
         return core::Error{core::ErrorCode::IoError, sqlite3_errmsg(db_)};
     }
     sqlite3_finalize(stmt);
+    if (sqlite3_changes(db_) == 0) {
+        return core::Error{core::ErrorCode::NotFound, "Job not found or already finished: " + job_id};
+    }
     return {};
 }
 

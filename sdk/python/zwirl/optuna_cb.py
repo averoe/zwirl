@@ -14,6 +14,8 @@ class ZwirlOptunaCallback:
 
     def __call__(self, study: Any, trial: Any) -> None:
         try:
+            if getattr(trial, "value", None) is None:
+                return
             zwirl.log(
                 {
                     self.metric_name: float(trial.value),

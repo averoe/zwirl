@@ -173,7 +173,7 @@ TEST(MlStages11To16, DiagnosticsDetectsFaultsAndKeepsHealthyRunsQuiet) {
     EXPECT_FALSE(f_findings.value().empty());
     EXPECT_EQ(f_findings.value()[0].code, "NAN_INF_METRIC");
 
-    auto q = alerts.list_queue("pending");
+    auto q = alerts.list_queue("delivered");
     ASSERT_TRUE(q.ok());
     EXPECT_EQ(q.value().size(), 1u);
 }

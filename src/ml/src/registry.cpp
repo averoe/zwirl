@@ -1,6 +1,8 @@
 #include "zwirl/ml/registry.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <sqlite3.h>
 #include <sstream>
@@ -12,6 +14,14 @@ namespace zwirl::ml {
 namespace {
 
 std::atomic<std::uint64_t> g_req_seq{0};
+
+std::string normalize_identity(std::string s) {
+    auto not_space = [](unsigned char ch) { return !std::isspace(ch); };
+    s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_space));
+    s.erase(std::find_if(s.rbegin(), s.rend(), not_space).base(), s.end());
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+}
 
 std::uint64_t now_ms() {
     using namespace std::chrono;
@@ -95,6 +105,10 @@ core::Result<void> ModelRegistry::ensure_schema() {
             reason TEXT NOT NULL,
             created_at_ms INTEGER NOT NULL,
             decided_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS ml_registry_users (
+            username TEXT PRIMARY KEY,
+            role TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS ml_registry_audit (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -236,11 +250,78 @@ core::Result<void> ModelRegistry::set_alias(const std::string& model_name,
     return {};
 }
 
+core::Result<void> ModelRegistry::set_user_role(const std::string& username,
+                                                const std::string& role,
+                                                const std::string& actor) {
+    const std::string norm_user = normalize_identity(username);
+    const std::string norm_role = normalize_identity(role);
+    if (norm_user.empty() ||
+        (norm_role != "viewer" && norm_role != "developer" && norm_role != "maintainer" &&
+         norm_role != "admin")) {
+        return core::make_error(core::ErrorCode::InvalidArgument, "Invalid username or role");
+    }
+    sqlite3_stmt* stmt = nullptr;
+    const char* up =
+        "INSERT OR REPLACE INTO ml_registry_users (username, role) VALUES (?1, ?2);";
+    if (sqlite3_prepare_v2(db_, up, -1, &stmt, nullptr) != SQLITE_OK) {
+        return core::make_error(core::ErrorCode::IoError, sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(stmt, 1, norm_user.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, norm_role.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        sqlite3_finalize(stmt);
+        return core::make_error(core::ErrorCode::IoError, sqlite3_errmsg(db_));
+    }
+    sqlite3_finalize(stmt);
+    append_audit(actor, "set_user_role", norm_user, norm_role);
+    return {};
+}
+
+core::Result<std::string> ModelRegistry::get_user_role(const std::string& username) const {
+    const std::string norm_user = normalize_identity(username);
+    sqlite3_stmt* stmt = nullptr;
+    const char* q = "SELECT role FROM ml_registry_users WHERE username=?1;";
+    if (sqlite3_prepare_v2(db_, q, -1, &stmt, nullptr) != SQLITE_OK) {
+        return core::make_error(core::ErrorCode::IoError, sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(stmt, 1, norm_user.c_str(), -1, SQLITE_TRANSIENT);
+    std::string role;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        role = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+    }
+    sqlite3_finalize(stmt);
+    if (role.empty()) {
+        return core::make_error(core::ErrorCode::NotFound, "User not registered: " + username);
+    }
+    return role;
+}
+
 core::Result<PromotionRequest> ModelRegistry::request_promotion(const std::string& model_name,
                                                                 std::uint32_t version,
                                                                 ModelStage target_stage,
                                                                 const std::string& requested_by,
                                                                 const std::string& reason) {
+    if (target_stage == ModelStage::None) {
+        return core::make_error(core::ErrorCode::InvalidArgument, "Invalid target stage");
+    }
+    {
+        sqlite3_stmt* vstmt = nullptr;
+        if (sqlite3_prepare_v2(
+                db_,
+                "SELECT 1 FROM ml_model_versions WHERE model_name=?1 AND version=?2;",
+                -1, &vstmt, nullptr) != SQLITE_OK) {
+            return core::make_error(core::ErrorCode::IoError, sqlite3_errmsg(db_));
+        }
+        sqlite3_bind_text(vstmt, 1, model_name.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(vstmt, 2, static_cast<int>(version));
+        const bool exists = (sqlite3_step(vstmt) == SQLITE_ROW);
+        sqlite3_finalize(vstmt);
+        if (!exists) {
+            return core::make_error(core::ErrorCode::NotFound,
+                                    "Model version not found: " + model_name + ":v" +
+                                        std::to_string(version));
+        }
+    }
     PromotionRequest req;
     req.request_id = "promo-" + std::to_string(now_ms()) + "-" +
                      std::to_string(g_req_seq.fetch_add(1, std::memory_order_relaxed));
@@ -282,10 +363,28 @@ core::Result<PromotionRequest> ModelRegistry::approve_promotion(const std::strin
                                                                 const std::string& approver,
                                                                 const std::string& approver_role,
                                                                 bool gate_passed) {
-    if (approver_role != "maintainer" && approver_role != "admin") {
-        append_audit(approver, "approve_denied_rbac", request_id, "role=" + approver_role);
+    // N15: Prefer stored role from ml_registry_users when configured (or when role is empty).
+    std::string effective_role = normalize_identity(approver_role);
+    {
+        sqlite3_stmt* cnt_stmt = nullptr;
+        int user_count = 0;
+        if (sqlite3_prepare_v2(db_, "SELECT COUNT(*) FROM ml_registry_users;", -1, &cnt_stmt,
+                               nullptr) == SQLITE_OK) {
+            if (sqlite3_step(cnt_stmt) == SQLITE_ROW) {
+                user_count = sqlite3_column_int(cnt_stmt, 0);
+            }
+            sqlite3_finalize(cnt_stmt);
+        }
+        if (user_count > 0 || effective_role.empty()) {
+            auto stored = get_user_role(approver);
+            effective_role = stored.ok() ? stored.value() : "";
+        }
+    }
+
+    if (effective_role != "maintainer" && effective_role != "admin") {
+        append_audit(approver, "approve_denied_rbac", request_id, "role=" + effective_role);
         return core::make_error(core::ErrorCode::PermissionDenied,
-                                "Role '" + approver_role + "' cannot approve promotions");
+                                "Role '" + effective_role + "' cannot approve promotions");
     }
 
     PromotionRequest req;
@@ -314,7 +413,13 @@ core::Result<PromotionRequest> ModelRegistry::approve_promotion(const std::strin
         sqlite3_finalize(stmt);
     }
 
-    if (approver == req.requested_by) {
+    if (req.status != "pending") {
+        append_audit(approver, "approve_denied_state", request_id, "status=" + req.status);
+        return core::make_error(core::ErrorCode::InvalidArgument,
+                                "Promotion request is already " + req.status);
+    }
+
+    if (normalize_identity(approver) == normalize_identity(req.requested_by)) {
         append_audit(approver, "approve_denied_sod", request_id, "self-approval blocked");
         return core::make_error(core::ErrorCode::PermissionDenied,
                                 "Separation of duties: requester cannot approve own promotion");
@@ -333,13 +438,18 @@ core::Result<PromotionRequest> ModelRegistry::approve_promotion(const std::strin
     {
         sqlite3_stmt* stmt = nullptr;
         const char* up =
-            "UPDATE ml_promotion_requests SET status='approved', approved_by=?1, decided_at_ms=?2 WHERE request_id=?3;";
+            "UPDATE ml_promotion_requests SET status='approved', approved_by=?1, decided_at_ms=?2 "
+            "WHERE request_id=?3 AND status='pending';";
         if (sqlite3_prepare_v2(db_, up, -1, &stmt, nullptr) == SQLITE_OK) {
             sqlite3_bind_text(stmt, 1, approver.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(req.decided_at_ms));
             sqlite3_bind_text(stmt, 3, request_id.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_step(stmt);
             sqlite3_finalize(stmt);
+        }
+        if (sqlite3_changes(db_) != 1) {
+            return core::make_error(core::ErrorCode::InvalidArgument,
+                                    "Promotion request already decided");
         }
     }
     {

@@ -31,12 +31,17 @@ std::string resolve_run_ref(RunManager& mgr,
 std::vector<double> collect_seed_values(RunManager& mgr,
                                         const std::string& run_id,
                                         const std::string& metric,
-                                        const std::string& seed_group_param) {
+                                        const std::string& seed_group_param,
+                                        bool& saw_non_finite) {
     std::vector<double> vals;
     if (seed_group_param.empty()) {
         auto pts = mgr.metrics().read_series(run_id, metric);
-        if (pts.ok() && !pts.value().empty() && std::isfinite(pts.value().back().value)) {
-            vals.push_back(pts.value().back().value);
+        if (pts.ok() && !pts.value().empty()) {
+            if (std::isfinite(pts.value().back().value)) {
+                vals.push_back(pts.value().back().value);
+            } else {
+                saw_non_finite = true;
+            }
         }
         return vals;
     }
@@ -66,8 +71,12 @@ std::vector<double> collect_seed_values(RunManager& mgr,
                                 : pj[seed_group_param].dump();
             if (g != target_group) continue;
             auto pts = mgr.metrics().read_series(r.run_id, metric);
-            if (pts.ok() && !pts.value().empty() && std::isfinite(pts.value().back().value)) {
-                vals.push_back(pts.value().back().value);
+            if (pts.ok() && !pts.value().empty()) {
+                if (std::isfinite(pts.value().back().value)) {
+                    vals.push_back(pts.value().back().value);
+                } else {
+                    saw_non_finite = true;
+                }
             }
         } catch (...) {
         }
@@ -106,11 +115,20 @@ core::Result<GateResult> RegressionGate::evaluate(RunManager& mgr,
         return res;
     }
 
-    auto b_vals = collect_seed_values(mgr, res.baseline_id, req.metric, req.seed_group_param);
-    auto c_vals = collect_seed_values(mgr, res.candidate_id, req.metric, req.seed_group_param);
+    bool b_non_finite = false;
+    bool c_non_finite = false;
+    auto b_vals =
+        collect_seed_values(mgr, res.baseline_id, req.metric, req.seed_group_param, b_non_finite);
+    auto c_vals =
+        collect_seed_values(mgr, res.candidate_id, req.metric, req.seed_group_param, c_non_finite);
     res.baseline_n = b_vals.size();
     res.candidate_n = c_vals.size();
 
+    if (b_non_finite || c_non_finite) {
+        res.outcome = GateOutcome::Inconclusive;
+        res.reason = "Metric '" + req.metric + "' contains non-finite (NaN/Inf) value";
+        return res;
+    }
     if (b_vals.empty() || c_vals.empty()) {
         res.outcome = GateOutcome::Inconclusive;
         res.reason = "Metric '" + req.metric + "' missing on baseline or candidate";

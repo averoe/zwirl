@@ -33,7 +33,8 @@ def detect_platform() -> str:
     return "jupyter"
 
 
-def platform_limits(platform: str) -> Dict[str, Any]:
+def platform_limits(platform: Optional[str] = None) -> Dict[str, Any]:
+    plat = platform or detect_platform()
     table: Dict[str, Dict[str, Any]] = {
         "colab": {"session_limit_s": 12 * 3600, "budget_gb": 15.0, "storage": "ephemeral_drive_mirror"},
         "kaggle": {"session_limit_s": 12 * 3600, "budget_gb": 20.0, "storage": "working_output_pack"},
@@ -42,47 +43,55 @@ def platform_limits(platform: str) -> Dict[str, Any]:
         "paperspace": {"session_limit_s": 6 * 3600, "budget_gb": 5.0, "storage": "public_free_tier"},
         "jupyter": {"session_limit_s": 0, "budget_gb": 0.0, "storage": "local_disk"},
     }
-    return table.get(platform, table["jupyter"])
+    return table.get(plat, table["jupyter"])
 
 
-def get_secret(name: str) -> Optional[str]:
+def get_secret(name: str, default: Optional[str] = None) -> Optional[str]:
     """Reads a secret safely from Colab userdata, Kaggle secrets, or environment variables."""
     platform = detect_platform()
     if platform == "colab":
         try:
             from google.colab import userdata  # type: ignore[import-not-found]
 
-            return userdata.get(name)
+            val = userdata.get(name)
+            if val is not None:
+                return val
         except Exception:
             pass
     if platform == "kaggle":
         try:
             from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
 
-            return UserSecretsClient().get_secret(name)
+            val = UserSecretsClient().get_secret(name)
+            if val is not None:
+                return val
         except Exception:
             pass
-    return os.environ.get(name)
+    return os.environ.get(name, default)
 
 
 def parse_duration_seconds(spec: str) -> float:
     s = spec.strip().lower()
+    if not s:
+        raise ValueError("Empty duration specification")
     total = 0.0
     num = ""
+    matched = False
+    units = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}
     for ch in s:
         if ch.isdigit() or ch == ".":
             num += ch
-        elif ch in ("h", "m", "s") and num:
-            val = float(num)
-            if ch == "h":
-                total += val * 3600.0
-            elif ch == "m":
-                total += val * 60.0
-            else:
-                total += val
+        elif ch in units and num:
+            total += float(num) * units[ch]
             num = ""
+            matched = True
+        elif not ch.isspace():
+            raise ValueError(f"Invalid duration specification: {spec!r}")
     if num:
         total += float(num)
+        matched = True
+    if not matched:
+        raise ValueError(f"Invalid duration specification: {spec!r}")
     return total
 
 
@@ -146,36 +155,51 @@ def should_stop(margin_seconds: float = 120.0) -> bool:
 
 
 def mirror_pack(
-    zwirl_dir: Path,
-    mirror_dir: Path,
+    zwirl_dir: Any,
+    mirror_dir: Any,
     seq: int = 1,
     budget_bytes: Optional[int] = None,
 ) -> Path:
-    """Packs `.zwirl` metrics/checkpoints into a numbered archive + manifest for Colab/Kaggle.
-    Never creates SQLite files on mounted drives.
-    """
-    mirror_dir.mkdir(parents=True, exist_ok=True)
-    lease_path = mirror_dir / "lease.json"
+    """Packs `.zwirl` metrics/checkpoints/media/ml.db into a numbered archive + manifest."""
+    import sqlite3
+    import tempfile
+
+    zdir = Path(zwirl_dir)
+    mdir = Path(mirror_dir)
+    mdir.mkdir(parents=True, exist_ok=True)
+    lease_path = mdir / "lease.json"
     lease_path.write_text(
         json.dumps({"session_id": _SESSION.session_id, "updated_at": time.time()}),
         encoding="utf-8",
     )
 
-    pack_path = mirror_dir / f"pack-{seq:06d}.tar.gz"
+    pack_path = mdir / f"pack-{seq:06d}.tar.gz"
     with tarfile.open(pack_path, "w:gz") as tar:
-        for sub in ("metrics", "checkpoints", "artifacts", "tables"):
-            p = zwirl_dir / sub
+        for sub in ("metrics", "checkpoints", "artifacts", "tables", "media"):
+            p = zdir / sub
             if p.exists():
                 tar.add(p, arcname=sub)
+        ml_db = zdir / "ml.db"
+        if ml_db.exists():
+            with tempfile.TemporaryDirectory() as tmp:
+                bak_db = Path(tmp) / "ml.db"
+                src_conn = sqlite3.connect(str(ml_db), timeout=5.0)
+                dst_conn = sqlite3.connect(str(bak_db))
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+                    src_conn.close()
+                tar.add(bak_db, arcname="ml.db")
 
     # Enforce optional mirror storage budget by pruning oldest pack files
     if budget_bytes is not None and budget_bytes > 0:
-        packs = sorted(mirror_dir.glob("pack-*.tar.gz"))
+        packs = sorted(mdir.glob("pack-*.tar.gz"))
         while len(packs) > 1 and sum(p.stat().st_size for p in packs) > budget_bytes:
             oldest = packs.pop(0)
             oldest.unlink(missing_ok=True)
 
-    manifest = mirror_dir / "manifest.json"
+    manifest = mdir / "manifest.json"
     manifest.write_text(
         json.dumps(
             {
@@ -191,22 +215,30 @@ def mirror_pack(
     return pack_path
 
 
-def resume_latest(mirror_dir: Path, target_zwirl_dir: Path) -> bool:
+def resume_latest(mirror_dir: Any, target_zwirl_dir: Any) -> bool:
     """Restores the latest valid pack from a mirror directory into a local `.zwirl` store."""
-    manifest_path = mirror_dir / "manifest.json"
+    mdir = Path(mirror_dir)
+    tdir = Path(target_zwirl_dir)
+    manifest_path = mdir / "manifest.json"
     if not manifest_path.exists():
         return False
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    pack_path = mirror_dir / manifest["pack"]
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        pack_path = mdir / manifest["pack"]
+    except (json.JSONDecodeError, KeyError, OSError):
+        return False
     if not pack_path.exists():
         return False
 
-    target_zwirl_dir.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(pack_path, "r:gz") as tar:
-        try:
-            tar.extractall(path=target_zwirl_dir, filter="data")
-        except TypeError:
-            tar.extractall(path=target_zwirl_dir)
+    tdir.mkdir(parents=True, exist_ok=True)
+    try:
+        with tarfile.open(pack_path, "r:gz") as tar:
+            try:
+                tar.extractall(path=tdir, filter="data")
+            except TypeError:
+                tar.extractall(path=tdir)
+    except (tarfile.TarError, OSError, EOFError):
+        return False
     return True
 
 

@@ -35,17 +35,45 @@ std::uint32_t crc32_compute(std::span<const std::byte> data) noexcept {
 }
 
 std::string sanitize_name(std::string_view s) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
     std::string out;
     out.reserve(s.size());
-    for (char c : s) {
+    for (char ch : s) {
+        const auto c = static_cast<unsigned char>(ch);
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
             c == '-' || c == '_' || c == '.') {
-            out.push_back(c);
+            out.push_back(ch);
         } else {
-            out.push_back('_');
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0x0Fu]);
+            out.push_back(kHex[c & 0x0Fu]);
         }
     }
     return out.empty() ? "series" : out;
+}
+
+std::string unsanitize_name(std::string_view s) {
+    auto hex_val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        return -1;
+    };
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+            const int hi = hex_val(s[i + 1]);
+            const int lo = hex_val(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
 }
 
 void encode_record(const MetricPoint& p, std::array<std::byte, kRecordBytes>& buf) noexcept {
@@ -209,7 +237,7 @@ core::Result<std::vector<SeriesSummary>> MetricStore::list_series(
     std::vector<SeriesSummary> out;
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file(ec) || entry.path().extension() != ".seg") continue;
-        const std::string name = entry.path().stem().string();
+        const std::string name = unsanitize_name(entry.path().stem().string());
         auto pts_res = read_series(run_id, name);
         if (!pts_res || pts_res.value().empty()) continue;
 

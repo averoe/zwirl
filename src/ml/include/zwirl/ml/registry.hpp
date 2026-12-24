@@ -82,6 +82,11 @@ public:
                                  std::uint32_t version,
                                  const std::string& actor);
 
+    core::Result<void> set_user_role(const std::string& username,
+                                     const std::string& role,
+                                     const std::string& actor = "system");
+    core::Result<std::string> get_user_role(const std::string& username) const;
+
     /// Requests stage promotion (e.g. to Staging or Production).
     core::Result<PromotionRequest> request_promotion(const std::string& model_name,
                                                      std::uint32_t version,

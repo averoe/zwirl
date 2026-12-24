@@ -225,7 +225,7 @@ core::Result<void> MetaDb::open() {
                         "PRAGMA journal_mode = WAL;"
                         "PRAGMA synchronous = FULL;"
                         "PRAGMA foreign_keys = ON;"
-                        "PRAGMA busy_timeout = 5000;");
+                        "PRAGMA busy_timeout = 15000;");
     if (!res) return res;
 
     res = exec_sql(impl_->db, kSchemaSql);
@@ -259,6 +259,34 @@ core::Result<void> MetaDb::commit_captures(std::span<const CaptureCommitItem> it
     if (!begin_res) return begin_res;
 
     auto rollback = [&]() { (void)exec_sql(impl_->db, "ROLLBACK;"); };
+
+    // Allocate device sequence numbers atomically inside BEGIN IMMEDIATE to prevent
+    // parallel-process UNIQUE(device_id, seq) collisions.
+    std::map<std::string, std::uint64_t> next_seq_by_device;
+    {
+        StmtGuard seq_stmt;
+        if (sqlite3_prepare_v2(
+                impl_->db,
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE device_id = ?1;",
+                -1, seq_stmt.out(), nullptr) != SQLITE_OK) {
+            std::string err = sqlite3_errmsg(impl_->db);
+            rollback();
+            return core::make_error(core::ErrorCode::DatabaseError, std::move(err));
+        }
+        for (const auto& item : items) {
+            if (next_seq_by_device.find(item.event.device_id) == next_seq_by_device.end()) {
+                sqlite3_reset(seq_stmt.get());
+                sqlite3_clear_bindings(seq_stmt.get());
+                bind_text(seq_stmt.get(), 1, item.event.device_id);
+                if (sqlite3_step(seq_stmt.get()) == SQLITE_ROW) {
+                    next_seq_by_device[item.event.device_id] =
+                        static_cast<std::uint64_t>(sqlite3_column_int64(seq_stmt.get(), 0));
+                } else {
+                    next_seq_by_device[item.event.device_id] = 1;
+                }
+            }
+        }
+    }
 
     StmtGuard insert_event;
     if (sqlite3_prepare_v2(
@@ -309,12 +337,13 @@ core::Result<void> MetaDb::commit_captures(std::span<const CaptureCommitItem> it
         const std::string objects_json = obj_arr.dump();
         const std::string_view type_str = core::to_string(item.event.type);
 
+        const std::uint64_t assigned_seq = next_seq_by_device[item.event.device_id]++;
         bind_text(insert_event.get(), 1, event_id);
         bind_text(insert_event.get(), 2, project_id);
         bind_text(insert_event.get(), 3, workspace_id);
         bind_text(insert_event.get(), 4, item.event.device_id);
         bind_text(insert_event.get(), 5, actors_json);
-        sqlite3_bind_int64(insert_event.get(), 6, static_cast<sqlite3_int64>(item.event.seq));
+        sqlite3_bind_int64(insert_event.get(), 6, static_cast<sqlite3_int64>(assigned_seq));
         bind_text(insert_event.get(), 7, type_str);
         sqlite3_bind_int(insert_event.get(), 8, static_cast<int>(item.event.schema));
         bind_text(insert_event.get(), 9, objects_json);

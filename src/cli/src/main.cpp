@@ -4,6 +4,7 @@
 #include "zwirl/core/snapshot.hpp"
 #include "zwirl/ml/alerts.hpp"
 #include "zwirl/ml/artifacts.hpp"
+#include "zwirl/ml/artifacts.hpp"
 #include "zwirl/ml/diagnostics.hpp"
 #include "zwirl/ml/distributed.hpp"
 #include "zwirl/ml/health_bundle.hpp"
@@ -99,7 +100,8 @@ std::string handle_ml_ipc(zwirl::agent::WorkspaceAgent& agent,
 }  // namespace
 
 int main(int argc, char** argv) {
-    CLI::App app{"Zwirl ML — local-first ML experiment versioning, checkpointing, and reconstruction"};
+    CLI::App app{"Zwirl — local-first ML experiment versioning, checkpointing, and reconstruction"};
+    app.set_version_flag("-V,--version", "0.2.0");
 
     bool json_output = false;
     app.add_flag("--json", json_output, "Emit machine-readable JSON output");
@@ -177,6 +179,7 @@ int main(int argc, char** argv) {
     std::string cmp_b;
     compare_cmd->add_option("run_a", cmp_a, "First run ID")->required();
     compare_cmd->add_option("run_b", cmp_b, "Second run ID")->required();
+    compare_cmd->add_flag("--json", json_output, "Output JSON");
 
     auto* reconstruct_cmd =
         app.add_subcommand("reconstruct", "Inspect or rebuild a saved state or run");
@@ -290,10 +293,16 @@ int main(int argc, char** argv) {
     model_promote_cmd->add_option("--reason", mp_reason, "Reason");
 
     auto* model_approve_cmd = app.add_subcommand("model-approve", "Approve a pending promotion request");
-    std::string ma_req, ma_actor = "bob", ma_role = "maintainer";
+    std::string ma_req, ma_actor = "bob", ma_role;
     model_approve_cmd->add_option("request_id", ma_req, "Request ID")->required();
     model_approve_cmd->add_option("--actor", ma_actor, "Approver")->default_val("bob");
-    model_approve_cmd->add_option("--role", ma_role, "Approver role")->default_val("maintainer");
+    model_approve_cmd->add_option("--role", ma_role, "Approver role (only used if no users registered)");
+
+    auto* model_role_cmd = app.add_subcommand("model-role", "Assign a stored registry role to a user");
+    std::string mrole_user, mrole_role, mrole_actor = "admin";
+    model_role_cmd->add_option("username", mrole_user, "Username")->required();
+    model_role_cmd->add_option("role", mrole_role, "viewer | developer | maintainer | admin")->required();
+    model_role_cmd->add_option("--actor", mrole_actor, "Admin actor")->default_val("admin");
 
     auto* sweep_create_cmd = app.add_subcommand("sweep-create", "Create or resume a hyperparameter sweep");
     std::string sw_id, sw_metric = "val_loss", sw_dir = "min", sw_space_json = "[]";
@@ -336,6 +345,8 @@ int main(int argc, char** argv) {
     auto* graph_cmd = app.add_subcommand("graph", "Display the snapshot DAG across workspaces");
 
     auto* share_cmd = app.add_subcommand("share", "Sync local state and runs to an optional hub");
+    share_cmd->add_option("--hub", hub_dir_arg, "Hub directory or http://host:port");
+    share_cmd->add_option("--token", hub_token, "Hub Bearer auth token");
 
     app.require_subcommand(1);
     CLI11_PARSE(app, argc, argv);
@@ -371,7 +382,8 @@ int main(int argc, char** argv) {
     zwirl::agent::WorkspaceAgent agent(root);
     auto open_res = agent.open();
     if (!open_res) {
-        std::cerr << "Error: " << open_res.error().message << "\n";
+        std::cerr << "Error: not a Zwirl project; run `zwirl init` ("
+                  << open_res.error().message << ")\n";
         return 1;
     }
 
@@ -514,6 +526,12 @@ int main(int argc, char** argv) {
     }
 
     if (*import_cmd) {
+        if (imp_source != "mlflow" && imp_source != "dvc" && imp_source != "tensorboard" &&
+            imp_source != "tb" && imp_source != "wandb" && imp_source != "csv") {
+            std::cerr << "Error: unknown import source '" << imp_source
+                      << "' (expected mlflow|dvc|tensorboard|wandb|csv)\n";
+            return 1;
+        }
         zwirl::ml::ImporterEngine imp;
         if (auto r = imp.open(root / ".zwirl"); !r) {
             std::cerr << "Error: " << r.error().message << "\n";
@@ -660,13 +678,33 @@ int main(int argc, char** argv) {
         }
         auto sa = runs.metrics().list_series(cmp_a);
         auto sb = runs.metrics().list_series(cmp_b);
-        std::cout << "Comparing " << cmp_a << " vs " << cmp_b << "\n";
-        if (sa && sb) {
-            for (const auto& a : sa.value()) {
-                for (const auto& b : sb.value()) {
-                    if (a.name == b.name) {
-                        std::cout << "  " << a.name << ": " << a.last_val << " vs " << b.last_val
-                                  << " (delta " << (b.last_val - a.last_val) << ")\n";
+        if (json_output) {
+            nlohmann::json diffs = nlohmann::json::array();
+            if (sa && sb) {
+                for (const auto& a : sa.value()) {
+                    for (const auto& b : sb.value()) {
+                        if (a.name == b.name) {
+                            diffs.push_back({{"metric", a.name},
+                                             {"a", a.last_val},
+                                             {"b", b.last_val},
+                                             {"delta", b.last_val - a.last_val}});
+                        }
+                    }
+                }
+            }
+            std::cout << nlohmann::json{{"run_a", cmp_a}, {"run_b", cmp_b}, {"metrics", diffs}}
+                             .dump(2)
+                      << "\n";
+        } else {
+            std::cout << "Comparing " << cmp_a << " vs " << cmp_b << "\n";
+            if (sa && sb) {
+                for (const auto& a : sa.value()) {
+                    for (const auto& b : sb.value()) {
+                        if (a.name == b.name) {
+                            std::cout << "  " << a.name << ": " << a.last_val << " vs "
+                                      << b.last_val << " (delta " << (b.last_val - a.last_val)
+                                      << ")\n";
+                        }
                     }
                 }
             }
@@ -723,6 +761,16 @@ int main(int argc, char** argv) {
     }
 
     if (*gate_cmd) {
+        if (gate_dir != "min" && gate_dir != "max") {
+            std::cerr << "Error: invalid --direction '" << gate_dir << "' (expected min|max)\n";
+            return 1;
+        }
+        if (gate_format != "text" && gate_format != "json" && gate_format != "md" &&
+            gate_format != "junit") {
+            std::cerr << "Error: invalid --format '" << gate_format
+                      << "' (expected text|json|md|junit)\n";
+            return 1;
+        }
         zwirl::ml::ModelRegistry reg;
         (void)reg.open(root / ".zwirl");
         zwirl::ml::GateRequest req;
@@ -769,10 +817,39 @@ int main(int argc, char** argv) {
     }
 
     if (*load_cmd) {
+        std::optional<zwirl::core::Blake3Hash> target_hash;
         auto h = zwirl::core::Blake3Hash::parse(load_snap);
-        if (!h) return 1;
-        auto res = agent.load_state(h.value(), load_recreate_env);
-        if (!res) return 1;
+        if (h) {
+            target_hash = h.value();
+        } else {
+            auto graph = agent.snapshot_graph();
+            if (graph) {
+                std::vector<zwirl::core::Blake3Hash> matches;
+                for (const auto& node : graph.value()) {
+                    const auto p = node.snapshot_id.prefixed();
+                    const auto hx = node.snapshot_id.hex();
+                    if (p.rfind(load_snap, 0) == 0 || hx.rfind(load_snap, 0) == 0) {
+                        matches.push_back(node.snapshot_id);
+                    }
+                }
+                if (matches.size() == 1) {
+                    target_hash = matches[0];
+                } else if (matches.size() > 1) {
+                    std::cerr << "Error: ambiguous snapshot prefix '" << load_snap << "'\n";
+                    return 1;
+                }
+            }
+        }
+        if (!target_hash) {
+            std::cerr << "Error: invalid or unknown snapshot '" << load_snap << "'\n";
+            return 1;
+        }
+        auto res = agent.load_state(*target_hash, load_recreate_env);
+        if (!res) {
+            std::cerr << "Error: " << res.error().message << "\n";
+            return 1;
+        }
+        std::cout << "Saved unsaved work to recovery snapshot before restoring.\n";
         std::cout << "Loaded state " << res.value().snapshot.id.prefixed() << "\n";
         return 0;
     }
@@ -815,20 +892,58 @@ int main(int argc, char** argv) {
     }
 
     if (*share_cmd) {
+        const bool is_http = (hub_dir_arg.rfind("http://", 0) == 0 ||
+                              hub_dir_arg.rfind("https://", 0) == 0);
+        if (is_http) {
+            std::string rest = (hub_dir_arg.rfind("https://", 0) == 0)
+                                   ? hub_dir_arg.substr(8)
+                                   : hub_dir_arg.substr(7);
+            auto slash = rest.find('/');
+            if (slash != std::string::npos) rest = rest.substr(0, slash);
+            std::string host = rest;
+            std::uint16_t port = (hub_dir_arg.rfind("https://", 0) == 0) ? 443 : 80;
+            auto colon = rest.rfind(':');
+            if (colon != std::string::npos) {
+                host = rest.substr(0, colon);
+                try {
+                    port = static_cast<std::uint16_t>(std::stoul(rest.substr(colon + 1)));
+                } catch (...) {
+                    std::cerr << "Error: invalid hub port in '" << hub_dir_arg << "'\n";
+                    return 1;
+                }
+            }
+            zwirl::sync::HttpSyncHub http_hub(host, port, hub_token);
+            auto res = zwirl::sync::SyncEngine::sync_workspace(agent, http_hub);
+            if (!res) {
+                std::cerr << "Error: " << res.error().message << "\n";
+                return 1;
+            }
+            std::cout << (res.value().synced ? "Synced" : "Sync paused (conflicts)") << "\n";
+            return res.value().synced ? 0 : 1;
+        }
         const std::filesystem::path hpath =
             hub_dir_arg.empty() ? (root / ".zwirl" / "hub") : std::filesystem::absolute(hub_dir_arg);
         zwirl::sync::LocalHub hub(hpath);
-        (void)hub.init();
+        auto hub_init = hub.init();
+        if (!hub_init) {
+            std::cerr << "Error: " << hub_init.error().message << "\n";
+            return 1;
+        }
         auto res = zwirl::sync::SyncEngine::sync_workspace(agent, hub);
         if (!res) {
             std::cerr << "Error: " << res.error().message << "\n";
             return 1;
         }
         std::cout << (res.value().synced ? "Synced" : "Sync paused (conflicts)") << "\n";
-        return 0;
+        return res.value().synced ? 0 : 1;
     }
 
     if (*table_set_cmd) {
+        auto run_chk = runs.get_run(tset_run);
+        if (!run_chk || !run_chk.value().has_value()) {
+            std::cerr << "Error: run not found: " << tset_run << "\n";
+            return 1;
+        }
         zwirl::ml::ResultsTable tbl;
         if (auto r = tbl.open(root / ".zwirl"); !r) {
             std::cerr << "Error: " << r.error().message << "\n";
@@ -866,6 +981,12 @@ int main(int argc, char** argv) {
     }
 
     if (*report_cmd) {
+        if (report_format != "html" && report_format != "csv" && report_format != "md" &&
+            report_format != "latex") {
+            std::cerr << "Error: unknown report format '" << report_format
+                      << "' (expected html|csv|md|latex)\n";
+            return 1;
+        }
         zwirl::ml::ResultsTable tbl;
         if (auto r = tbl.open(root / ".zwirl"); !r) {
             std::cerr << "Error: " << r.error().message << "\n";
@@ -875,6 +996,13 @@ int main(int argc, char** argv) {
         if (!view_res) {
             std::cerr << "Error: " << view_res.error().message << "\n";
             return 1;
+        }
+        if (!report_sort.empty()) {
+            const auto& cols = view_res.value().columns;
+            if (std::find(cols.begin(), cols.end(), report_sort) == cols.end()) {
+                std::cerr << "Error: unknown sort column '" << report_sort << "'\n";
+                return 1;
+            }
         }
         std::string rendered;
         if (report_format == "csv") {
@@ -901,6 +1029,17 @@ int main(int argc, char** argv) {
         if (auto r = jq.open(root / ".zwirl"); !r) {
             std::cerr << "Error: " << r.error().message << "\n";
             return 1;
+        }
+        if (!sub_after.empty()) {
+            auto dep = jq.get_job(sub_after);
+            if (!dep) {
+                std::cerr << "Error: dependency job not found: " << sub_after << "\n";
+                return 1;
+            }
+        }
+        if (sub_gpus > 8) {
+            std::cerr << "Warning: job requests " << sub_gpus
+                      << " GPUs and may remain queued if local pool is smaller.\n";
         }
         zwirl::ml::JobSubmitRequest req;
         req.command = sub_cmd_str;
@@ -990,6 +1129,12 @@ int main(int argc, char** argv) {
     }
 
     if (*alert_add_cmd) {
+        if (al_sink != "webhook" && al_sink != "slack" && al_sink != "discord" &&
+            al_sink != "teams" && al_sink != "smtp" && al_sink != "desktop" &&
+            al_sink != "command") {
+            std::cerr << "Error: unknown alert sink '" << al_sink << "'\n";
+            return 1;
+        }
         zwirl::ml::AlertManager alerts;
         if (auto r = alerts.open(root / ".zwirl"); !r) return 1;
         zwirl::ml::AlertRule rule;
@@ -999,7 +1144,10 @@ int main(int argc, char** argv) {
         rule.target_ref = al_target;
         rule.secret_env_var = al_secret_env;
         auto r = alerts.add_rule(rule);
-        if (!r) return 1;
+        if (!r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
+        }
         std::cout << "Added alert rule " << r.value().rule_id << "\n";
         return 0;
     }
@@ -1024,9 +1172,26 @@ int main(int argc, char** argv) {
     }
 
     if (*model_reg_cmd) {
+        auto run_chk = runs.get_run(mr_run);
+        if (!run_chk || !run_chk.value().has_value()) {
+            std::cerr << "Error: run not found: " << mr_run << "\n";
+            return 1;
+        }
+        zwirl::ml::ArtifactStore art_store;
+        if (auto ar = art_store.open(root / ".zwirl"); !ar) {
+            std::cerr << "Error: " << ar.error().message << "\n";
+            return 1;
+        }
+        auto art_res = art_store.get_artifact(mr_art);
+        if (!art_res) {
+            std::cerr << "Error: artifact not found: " << mr_art << "\n";
+            return 1;
+        }
+        const std::string effective_hash =
+            (mr_hash == "b3:00" || mr_hash.empty()) ? art_res.value().content_hash : mr_hash;
         zwirl::ml::ModelRegistry reg;
         if (auto r = reg.open(root / ".zwirl"); !r) return 1;
-        auto r = reg.register_version(mr_name, mr_run, mr_art, mr_hash, mr_actor, mr_card);
+        auto r = reg.register_version(mr_name, mr_run, mr_art, effective_hash, mr_actor, mr_card);
         if (!r) {
             std::cerr << "Error: " << r.error().message << "\n";
             return 1;
@@ -1050,6 +1215,11 @@ int main(int argc, char** argv) {
     }
 
     if (*model_promote_cmd) {
+        if (mp_stage != "staging" && mp_stage != "production" && mp_stage != "archived") {
+            std::cerr << "Error: invalid stage '" << mp_stage
+                      << "' (expected staging|production|archived)\n";
+            return 1;
+        }
         zwirl::ml::ModelRegistry reg;
         if (auto r = reg.open(root / ".zwirl"); !r) return 1;
         auto r = reg.request_promotion(mp_name, mp_ver,
@@ -1060,6 +1230,18 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::cout << "Created promotion request " << r.value().request_id << "\n";
+        return 0;
+    }
+
+    if (*model_role_cmd) {
+        zwirl::ml::ModelRegistry reg;
+        if (auto r = reg.open(root / ".zwirl"); !r) return 1;
+        auto r = reg.set_user_role(mrole_user, mrole_role, mrole_actor);
+        if (!r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
+        }
+        std::cout << "Assigned role '" << mrole_role << "' to '" << mrole_user << "'\n";
         return 0;
     }
 
@@ -1081,6 +1263,10 @@ int main(int argc, char** argv) {
         std::vector<zwirl::ml::SweepParamSpec> space;
         try {
             auto arr = nlohmann::json::parse(sw_space_json);
+            if (!arr.is_array()) {
+                std::cerr << "Error: --space must be a JSON array\n";
+                return 1;
+            }
             for (const auto& item : arr) {
                 zwirl::ml::SweepParamSpec p;
                 p.name = item.value("name", "");
@@ -1092,10 +1278,15 @@ int main(int argc, char** argv) {
                 }
                 space.push_back(std::move(p));
             }
-        } catch (...) {
+        } catch (const std::exception& e) {
+            std::cerr << "Error: invalid --space JSON: " << e.what() << "\n";
+            return 1;
         }
         auto r = sw.create_sweep(sw_id, sw_metric, sw_dir, space, sw_max);
-        if (!r) return 1;
+        if (!r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
+        }
         std::cout << "Sweep '" << sw_id << "' ready (max_trials=" << sw_max << ")\n";
         return 0;
     }

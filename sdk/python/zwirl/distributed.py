@@ -108,7 +108,7 @@ class DistributedCoordinator:
             conn.close()
 
         if committed_payload:
-            zwirl.log(committed_payload, step=step)
+            zwirl.log(committed_payload, step=step, run_id=self.run_id)
         return results
 
     def checkpoint_barrier(

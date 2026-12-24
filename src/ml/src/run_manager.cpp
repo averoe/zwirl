@@ -11,6 +11,19 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <iostream>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace zwirl::ml {
 
@@ -571,16 +584,29 @@ core::Result<HealthReport> RunManager::health_check(agent::WorkspaceAgent& agent
         }
     }
 
-    // Repair any torn metric segments if --fix
-    if (fix && std::filesystem::exists(impl_->zwirl_dir / "metrics", ec)) {
+    // Check / repair any torn metric segments
+    if (std::filesystem::exists(impl_->zwirl_dir / "metrics", ec)) {
         for (const auto& run_dir :
              std::filesystem::directory_iterator(impl_->zwirl_dir / "metrics", ec)) {
             if (!run_dir.is_directory(ec)) continue;
             const std::string rid = run_dir.path().filename().string();
             for (const auto& seg : std::filesystem::directory_iterator(run_dir.path(), ec)) {
                 if (seg.path().extension() != ".seg") continue;
-                auto trunc = impl_->metrics.repair_series(rid, seg.path().stem().string());
-                if (trunc && trunc.value() > 0) ++rep.repaired_segments;
+                const std::string sname = seg.path().stem().string();
+                if (fix) {
+                    auto trunc = impl_->metrics.repair_series(rid, sname);
+                    if (trunc && trunc.value() > 0) ++rep.repaired_segments;
+                } else {
+                    const auto fsize = std::filesystem::file_size(seg.path(), ec);
+                    auto pts = impl_->metrics.read_series(rid, sname);
+                    const std::uint64_t valid_bytes =
+                        pts ? static_cast<std::uint64_t>(pts.value().size()) * 28ULL : 0ULL;
+                    if (!ec && valid_bytes < fsize) {
+                        rep.healthy = false;
+                        rep.warnings.push_back("Torn or corrupt metric segment: " +
+                                               seg.path().filename().string());
+                    }
+                }
             }
         }
     }
@@ -588,6 +614,43 @@ core::Result<HealthReport> RunManager::health_check(agent::WorkspaceAgent& agent
     rep.checks.push_back("metrics store: ok");
     return rep;
 }
+
+#ifdef _WIN32
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+std::wstring quote_win_arg(const std::wstring& arg) {
+    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+        return arg;
+    }
+    std::wstring out = L"\"";
+    for (auto it = arg.begin();; ++it) {
+        std::size_t backslashes = 0;
+        while (it != arg.end() && *it == L'\\') {
+            ++it;
+            ++backslashes;
+        }
+        if (it == arg.end()) {
+            out.append(backslashes * 2, L'\\');
+            break;
+        }
+        if (*it == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(*it);
+        }
+    }
+    out.push_back(L'"');
+    return out;
+}
+#endif
 
 core::Result<RunRecord> execute_ml_run(agent::WorkspaceAgent& agent,
                                        RunManager& runs,
@@ -608,29 +671,132 @@ core::Result<RunRecord> execute_ml_run(agent::WorkspaceAgent& agent,
     if (!start_res) return start_res.error();
     const auto run = start_res.value();
 
-    const std::string shell_cmd =
-        "cd \"" + agent.project_root().string() + "\" && " + full_cmd + " 2>&1";
-#ifdef _WIN32
-    std::FILE* pipe = _popen(shell_cmd.c_str(), "r");
-#else
-    std::FILE* pipe = ::popen(shell_cmd.c_str(), "r");
-#endif
-    std::string captured_out;
-    if (pipe != nullptr) {
-        std::array<char, 1024> buf{};
-        while (std::fgets(buf.data(), static_cast<int>(buf.size()), pipe) != nullptr) {
-            captured_out += buf.data();
-        }
-#ifdef _WIN32
-        const int rc = _pclose(pipe);
-#else
-        const int rc = ::pclose(pipe);
-#endif
-        const RunStatus st = (rc == 0) ? RunStatus::Finished : RunStatus::Failed;
-        return runs.finish_run(agent, run.run_id, st, rc, captured_out, "");
-    }
+    const auto zwirl_dir = agent.project_root() / ".zwirl";
+    const auto log_path = zwirl_dir / "runs" / run.run_id / "output.log";
+    std::error_code ec;
+    std::filesystem::create_directories(log_path.parent_path(), ec);
+    std::ofstream log_file(log_path, std::ios::binary | std::ios::trunc);
 
-    return runs.finish_run(agent, run.run_id, RunStatus::Failed, 1, "", "Failed to spawn command");
+    std::string captured_out;
+    int exit_code = 1;
+    bool spawned = false;
+
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE read_pipe = nullptr;
+    HANDLE write_pipe = nullptr;
+    if (CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+        SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+        std::wstring cmdline;
+        for (std::size_t i = 0; i < command_args.size(); ++i) {
+            if (i > 0) cmdline.push_back(L' ');
+            cmdline += quote_win_arg(utf8_to_wide(command_args[i]));
+        }
+
+        SetEnvironmentVariableW(L"ZWIRL_RUN_ID", utf8_to_wide(run.run_id).c_str());
+        SetEnvironmentVariableW(L"ZWIRL_DIR", utf8_to_wide(zwirl_dir.string()).c_str());
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = write_pipe;
+        si.hStdError = write_pipe;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+        PROCESS_INFORMATION pi{};
+        const std::wstring cwd_w = utf8_to_wide(agent.project_root().string());
+        if (CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE, 0, nullptr,
+                           cwd_w.c_str(), &si, &pi)) {
+            spawned = true;
+            CloseHandle(write_pipe);
+            write_pipe = nullptr;
+
+            std::array<char, 4096> buf{};
+            DWORD bytes_read = 0;
+            while (ReadFile(read_pipe, buf.data(), static_cast<DWORD>(buf.size()),
+                            &bytes_read, nullptr) &&
+                   bytes_read > 0) {
+                std::cout.write(buf.data(), bytes_read);
+                std::cout.flush();
+                if (log_file.is_open()) {
+                    log_file.write(buf.data(), bytes_read);
+                    log_file.flush();
+                }
+                captured_out.append(buf.data(), bytes_read);
+            }
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            DWORD win_rc = 1;
+            if (GetExitCodeProcess(pi.hProcess, &win_rc)) {
+                exit_code = static_cast<int>(win_rc);
+            }
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        } else {
+            CloseHandle(write_pipe);
+            exit_code = 127;
+        }
+        CloseHandle(read_pipe);
+    }
+#else
+    int pipefd[2]{-1, -1};
+    if (::pipe(pipefd) == 0) {
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            ::close(pipefd[0]);
+            ::dup2(pipefd[1], STDOUT_FILENO);
+            ::dup2(pipefd[1], STDERR_FILENO);
+            ::close(pipefd[1]);
+            (void)::chdir(agent.project_root().c_str());
+            ::setenv("ZWIRL_RUN_ID", run.run_id.c_str(), 1);
+            ::setenv("ZWIRL_DIR", zwirl_dir.c_str(), 1);
+            std::vector<char*> argv_exec;
+            argv_exec.reserve(command_args.size() + 1);
+            for (const auto& a : command_args) {
+                argv_exec.push_back(const_cast<char*>(a.c_str()));
+            }
+            argv_exec.push_back(nullptr);
+            ::execvp(argv_exec[0], argv_exec.data());
+            _exit(127);
+        } else if (pid > 0) {
+            spawned = true;
+            ::close(pipefd[1]);
+            std::array<char, 4096> buf{};
+            ssize_t n = 0;
+            while ((n = ::read(pipefd[0], buf.data(), buf.size())) > 0) {
+                const auto u = static_cast<std::size_t>(n);
+                std::cout.write(buf.data(), static_cast<std::streamsize>(u));
+                std::cout.flush();
+                if (log_file.is_open()) {
+                    log_file.write(buf.data(), static_cast<std::streamsize>(u));
+                    log_file.flush();
+                }
+                captured_out.append(buf.data(), u);
+            }
+            ::close(pipefd[0]);
+            int status = 0;
+            if (::waitpid(pid, &status, 0) >= 0) {
+                if (WIFEXITED(status)) {
+                    exit_code = WEXITSTATUS(status);
+                } else if (WIFSIGNALED(status)) {
+                    exit_code = 128 + WTERMSIG(status);
+                }
+            }
+        } else {
+            ::close(pipefd[0]);
+            ::close(pipefd[1]);
+        }
+    }
+#endif
+
+    if (!spawned) {
+        return runs.finish_run(agent, run.run_id, RunStatus::Failed, exit_code, captured_out,
+                               "Failed to spawn command: " + command_args[0]);
+    }
+    const RunStatus st = (exit_code == 0) ? RunStatus::Finished : RunStatus::Failed;
+    return runs.finish_run(agent, run.run_id, st, exit_code, captured_out, "");
 }
 
 }  // namespace zwirl::ml

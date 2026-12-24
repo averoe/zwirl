@@ -108,7 +108,7 @@ class ZwirlMlPythonTests(unittest.TestCase):
             self.assertTrue((mdir / "val_loss.seg").exists())
             self.assertTrue((mdir / "eval_acc.seg").exists())
             self.assertTrue((mdir / "loss.seg").exists())
-            self.assertTrue((mdir / "sklearn_fit_time_s.seg").exists())
+            self.assertTrue((mdir / "sklearn%2Ffit_time_s.seg").exists())
 
             # 5. Rank-0 check
             os.environ["RANK"] = "1"
