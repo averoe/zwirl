@@ -1,5 +1,7 @@
+MANIFEST.in
 README.md
 pyproject.toml
+tests/test_e2e_bugfixes.py
 tests/test_zwirl_ml.py
 zwirl/__init__.py
 zwirl/_cli.py
@@ -14,5 +16,3 @@ zwirl.egg-info/dependency_links.txt
 zwirl.egg-info/entry_points.txt
 zwirl.egg-info/requires.txt
 zwirl.egg-info/top_level.txt
-zwirl/bin/zwirl-hub.exe
-zwirl/bin/zwirl.exe

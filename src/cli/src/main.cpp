@@ -101,7 +101,7 @@ std::string handle_ml_ipc(zwirl::agent::WorkspaceAgent& agent,
 
 int main(int argc, char** argv) {
     CLI::App app{"Zwirl — local-first ML experiment versioning, checkpointing, and reconstruction"};
-    app.set_version_flag("-V,--version", "0.2.0");
+    app.set_version_flag("-V,--version", "0.2.1");
 
     bool json_output = false;
     app.add_flag("--json", json_output, "Emit machine-readable JSON output");

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zwirl"
-version = "0.2.0"
+version = "0.2.1"
 description = "Local-first ML experiment versioning, crash-safe checkpointing, and reconstruction"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -18,6 +18,9 @@ zwirl-hub = "zwirl._cli:main_hub"
 [project.optional-dependencies]
 sweeps = ["optuna>=3.0"]
 mlflow = ["mlflow>=2.0"]
+
+[tool.setuptools]
+include-package-data = false
 
 [tool.setuptools.packages.find]
 include = ["zwirl*"]

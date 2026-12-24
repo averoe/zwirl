@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: zwirl
-Version: 0.2.0
+Version: 0.2.1
 Summary: Local-first ML experiment versioning, crash-safe checkpointing, and reconstruction
 License: Apache-2.0
 Requires-Python: >=3.9

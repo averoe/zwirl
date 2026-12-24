@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(Zwirl
-    VERSION 0.2.0
+    VERSION 0.2.1
     DESCRIPTION "Local-first, offline-first ML experiment versioning, checkpointing, and reconstruction platform"
     LANGUAGES C CXX
 )
