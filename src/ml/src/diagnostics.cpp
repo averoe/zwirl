@@ -97,12 +97,13 @@ core::Result<std::vector<RunDiagnostic>> DiagnosticsEngine::analyze_and_store(
             if (pts.empty()) continue;
 
             bool has_nan = false;
-            double first_val = pts.front().value;
+            double best_val = std::numeric_limits<double>::infinity();
             double max_abs = 0.0;
             for (const auto& p : pts) {
                 if (!std::isfinite(p.value)) {
                     has_nan = true;
                 } else {
+                    best_val = std::min(best_val, p.value);
                     max_abs = std::max(max_abs, std::abs(p.value));
                 }
             }
@@ -111,13 +112,19 @@ core::Result<std::vector<RunDiagnostic>> DiagnosticsEngine::analyze_and_store(
                                     "Series '" + s.name + "' contains NaN or Inf values",
                                     "Lower learning rate or enable gradient clipping"});
             }
-            if (s.name.find("loss") != std::string::npos && std::isfinite(first_val) &&
-                std::isfinite(s.last_val) && first_val > 0.0 &&
-                s.last_val > first_val * cfg.divergence_factor) {
-                findings.push_back({"critical", "LOSS_DIVERGENCE",
-                                    "Loss series '" + s.name + "' diverged >" +
-                                        std::to_string(cfg.divergence_factor) + "x from start",
-                                    "Check learning rate warmup and weight decay"});
+            if (s.name.find("loss") != std::string::npos && std::isfinite(best_val) &&
+                std::isfinite(s.last_val)) {
+                const bool diverged =
+                    (best_val > 0.0 && s.last_val > best_val * cfg.divergence_factor) ||
+                    (best_val <= 0.0 &&
+                     s.last_val >
+                         best_val + std::max(10.0, std::abs(best_val) * cfg.divergence_factor));
+                if (diverged) {
+                    findings.push_back({"critical", "LOSS_DIVERGENCE",
+                                        "Loss series '" + s.name + "' diverged from best " +
+                                            std::to_string(best_val),
+                                        "Check learning rate warmup and weight decay"});
+                }
             }
             if (s.name.find("grad") != std::string::npos && max_abs > cfg.grad_norm_threshold) {
                 findings.push_back({"warning", "GRADIENT_EXPLOSION",
@@ -193,20 +200,15 @@ core::Result<std::vector<RunDiagnostic>> DiagnosticsEngine::analyze_and_store(
         }
     }
 
+    if (alerts != nullptr && findings.empty()) {
+        AlertEvalContext actx;
+        actx.run_id = run_id;
+        actx.status = std::string(to_string(run.status));
+        (void)alerts->evaluate_and_enqueue(actx);
+    }
+
     if (alerts != nullptr) {
-        (void)alerts->deliver_pending(
-            [](const AlertEvent& ev, std::string& err) -> bool {
-                if (ev.sink == AlertSink::Desktop) {
-                    return true;
-                }
-                if (ev.sink == AlertSink::Command && !ev.target_ref.empty()) {
-                    const int rc = std::system(ev.target_ref.c_str());
-                    if (rc != 0) err = "command exited with " + std::to_string(rc);
-                    return rc == 0;
-                }
-                err = "offline: remote sink delivery deferred";
-                return false;
-            });
+        (void)alerts->deliver_pending(AlertManager::default_transport);
     }
 
     return findings;

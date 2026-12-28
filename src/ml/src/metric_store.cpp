@@ -151,7 +151,11 @@ core::Result<void> MetricStore::append(
 
 core::Result<std::vector<MetricPoint>> MetricStore::read_series(
     std::string_view run_id, std::string_view series_name) const {
-    const auto path = segment_path(run_id, series_name);
+    return read_series_file(segment_path(run_id, series_name));
+}
+
+core::Result<std::vector<MetricPoint>> MetricStore::read_series_file(
+    const std::filesystem::path& path) const {
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) {
         return std::vector<MetricPoint>{};
@@ -262,13 +266,16 @@ core::Result<std::vector<SeriesSummary>> MetricStore::list_series(
 
 core::Result<std::size_t> MetricStore::repair_series(
     std::string_view run_id, std::string_view series_name) {
-    const auto path = segment_path(run_id, series_name);
+    return repair_series_file(segment_path(run_id, series_name));
+}
+
+core::Result<std::size_t> MetricStore::repair_series_file(const std::filesystem::path& path) {
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) {
         return std::size_t{0};
     }
     const std::uint64_t orig_size = std::filesystem::file_size(path, ec);
-    auto pts_res = read_series(run_id, series_name);
+    auto pts_res = read_series_file(path);
     if (!pts_res) return pts_res.error();
     const std::uint64_t valid_bytes = static_cast<std::uint64_t>(pts_res.value().size()) * kRecordBytes;
     if (valid_bytes < orig_size) {

@@ -6,9 +6,12 @@
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -19,6 +22,7 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -129,6 +133,35 @@ CheckpointFormat parse_format(std::string_view s) noexcept {
     return CheckpointFormat::Generic;
 }
 
+std::atomic<int> g_run_signal{0};
+#ifdef _WIN32
+std::atomic<void*> g_win_child_proc{nullptr};
+void handle_run_signal(int sig) {
+    g_run_signal.store(sig, std::memory_order_relaxed);
+    void* h = g_win_child_proc.load(std::memory_order_acquire);
+    if (h != nullptr) {
+        ::TerminateProcess(static_cast<HANDLE>(h), static_cast<UINT>(128 + sig));
+    }
+}
+#else
+std::atomic<pid_t> g_posix_child_pgid{0};
+void handle_run_signal(int sig) {
+    g_run_signal.store(sig, std::memory_order_relaxed);
+    const pid_t pgid = g_posix_child_pgid.load(std::memory_order_acquire);
+    if (pgid > 0) {
+        ::kill(-pgid, sig);
+        ::kill(pgid, sig);
+    }
+}
+#endif
+
+constexpr std::size_t kMaxCapturedMemBytes = 256 * 1024;
+void append_capped(std::string& dst, const char* data, std::size_t len) {
+    if (dst.size() >= kMaxCapturedMemBytes) return;
+    const std::size_t take = std::min(len, kMaxCapturedMemBytes - dst.size());
+    dst.append(data, take);
+}
+
 std::string detect_hardware_json() {
 #ifdef _WIN32
     const std::string os_name = "windows";
@@ -142,12 +175,28 @@ std::string detect_hardware_json() {
 
 std::string detect_env_json(agent::WorkspaceAgent& agent) {
     nlohmann::json deps = nlohmann::json::array();
+    std::string primary_manifest;
+    std::string primary_hash;
     for (const auto& e : agent.detect_environments()) {
+        std::string mhash;
+        const auto mpath = agent.project_root() / e.manifest_file;
+        auto h_res = core::Blake3Hash::from_file(mpath);
+        if (h_res) mhash = h_res.value().hex();
+        if (primary_manifest.empty() && !mhash.empty()) {
+            primary_manifest = e.manifest_file;
+            primary_hash = mhash;
+        }
         deps.push_back({{"ecosystem", e.ecosystem},
                         {"manifest", e.manifest_file},
+                        {"manifest_hash", mhash},
                         {"install_command", e.install_command}});
     }
-    return nlohmann::json{{"detected_dependencies", std::move(deps)}}.dump();
+    nlohmann::json out = {{"detected_dependencies", std::move(deps)}};
+    if (!primary_manifest.empty()) {
+        out["manifest"] = primary_manifest;
+        out["manifest_hash"] = primary_hash;
+    }
+    return out.dump();
 }
 
 }  // namespace
@@ -589,16 +638,14 @@ core::Result<HealthReport> RunManager::health_check(agent::WorkspaceAgent& agent
         for (const auto& run_dir :
              std::filesystem::directory_iterator(impl_->zwirl_dir / "metrics", ec)) {
             if (!run_dir.is_directory(ec)) continue;
-            const std::string rid = run_dir.path().filename().string();
             for (const auto& seg : std::filesystem::directory_iterator(run_dir.path(), ec)) {
                 if (seg.path().extension() != ".seg") continue;
-                const std::string sname = seg.path().stem().string();
                 if (fix) {
-                    auto trunc = impl_->metrics.repair_series(rid, sname);
+                    auto trunc = impl_->metrics.repair_series_file(seg.path());
                     if (trunc && trunc.value() > 0) ++rep.repaired_segments;
                 } else {
                     const auto fsize = std::filesystem::file_size(seg.path(), ec);
-                    auto pts = impl_->metrics.read_series(rid, sname);
+                    auto pts = impl_->metrics.read_series_file(seg.path());
                     const std::uint64_t valid_bytes =
                         pts ? static_cast<std::uint64_t>(pts.value().size()) * 28ULL : 0ULL;
                     if (!ec && valid_bytes < fsize) {
@@ -681,6 +728,13 @@ core::Result<RunRecord> execute_ml_run(agent::WorkspaceAgent& agent,
     int exit_code = 1;
     bool spawned = false;
 
+    g_run_signal.store(0, std::memory_order_relaxed);
+    auto prev_sigint = std::signal(SIGINT, handle_run_signal);
+    auto prev_sigterm = std::signal(SIGTERM, handle_run_signal);
+#ifndef _WIN32
+    auto prev_sighup = std::signal(SIGHUP, handle_run_signal);
+#endif
+
 #ifdef _WIN32
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -711,6 +765,7 @@ core::Result<RunRecord> execute_ml_run(agent::WorkspaceAgent& agent,
         if (CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE, 0, nullptr,
                            cwd_w.c_str(), &si, &pi)) {
             spawned = true;
+            g_win_child_proc.store(pi.hProcess, std::memory_order_release);
             CloseHandle(write_pipe);
             write_pipe = nullptr;
 
@@ -725,9 +780,10 @@ core::Result<RunRecord> execute_ml_run(agent::WorkspaceAgent& agent,
                     log_file.write(buf.data(), bytes_read);
                     log_file.flush();
                 }
-                captured_out.append(buf.data(), bytes_read);
+                append_capped(captured_out, buf.data(), bytes_read);
             }
             WaitForSingleObject(pi.hProcess, INFINITE);
+            g_win_child_proc.store(nullptr, std::memory_order_release);
             DWORD win_rc = 1;
             if (GetExitCodeProcess(pi.hProcess, &win_rc)) {
                 exit_code = static_cast<int>(win_rc);
@@ -745,11 +801,14 @@ core::Result<RunRecord> execute_ml_run(agent::WorkspaceAgent& agent,
     if (::pipe(pipefd) == 0) {
         const pid_t pid = ::fork();
         if (pid == 0) {
+            (void)::setpgid(0, 0);
             ::close(pipefd[0]);
             ::dup2(pipefd[1], STDOUT_FILENO);
             ::dup2(pipefd[1], STDERR_FILENO);
             ::close(pipefd[1]);
-            (void)::chdir(agent.project_root().c_str());
+            if (::chdir(agent.project_root().c_str()) != 0) {
+                _exit(127);
+            }
             ::setenv("ZWIRL_RUN_ID", run.run_id.c_str(), 1);
             ::setenv("ZWIRL_DIR", zwirl_dir.c_str(), 1);
             std::vector<char*> argv_exec;
@@ -762,6 +821,7 @@ core::Result<RunRecord> execute_ml_run(agent::WorkspaceAgent& agent,
             _exit(127);
         } else if (pid > 0) {
             spawned = true;
+            g_posix_child_pgid.store(pid, std::memory_order_release);
             ::close(pipefd[1]);
             std::array<char, 4096> buf{};
             ssize_t n = 0;
@@ -773,16 +833,17 @@ core::Result<RunRecord> execute_ml_run(agent::WorkspaceAgent& agent,
                     log_file.write(buf.data(), static_cast<std::streamsize>(u));
                     log_file.flush();
                 }
-                captured_out.append(buf.data(), u);
+                append_capped(captured_out, buf.data(), u);
             }
             ::close(pipefd[0]);
             int status = 0;
-            if (::waitpid(pid, &status, 0) >= 0) {
-                if (WIFEXITED(status)) {
-                    exit_code = WEXITSTATUS(status);
-                } else if (WIFSIGNALED(status)) {
-                    exit_code = 128 + WTERMSIG(status);
-                }
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            g_posix_child_pgid.store(0, std::memory_order_release);
+            if (WIFEXITED(status)) {
+                exit_code = WEXITSTATUS(status);
+            } else if (WIFSIGNALED(status)) {
+                exit_code = 128 + WTERMSIG(status);
             }
         } else {
             ::close(pipefd[0]);
@@ -791,11 +852,20 @@ core::Result<RunRecord> execute_ml_run(agent::WorkspaceAgent& agent,
     }
 #endif
 
+    std::signal(SIGINT, prev_sigint);
+    std::signal(SIGTERM, prev_sigterm);
+#ifndef _WIN32
+    std::signal(SIGHUP, prev_sighup);
+#endif
+
     if (!spawned) {
         return runs.finish_run(agent, run.run_id, RunStatus::Failed, exit_code, captured_out,
                                "Failed to spawn command: " + command_args[0]);
     }
-    const RunStatus st = (exit_code == 0) ? RunStatus::Finished : RunStatus::Failed;
+    const int sig_rcvd = g_run_signal.load(std::memory_order_relaxed);
+    const RunStatus st = (sig_rcvd != 0)
+                             ? RunStatus::Preempted
+                             : ((exit_code == 0) ? RunStatus::Finished : RunStatus::Failed);
     return runs.finish_run(agent, run.run_id, st, exit_code, captured_out, "");
 }
 

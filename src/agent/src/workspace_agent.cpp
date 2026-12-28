@@ -565,8 +565,59 @@ core::Result<void> write_tree_to_disk(const std::filesystem::path& project_root,
         current_map.emplace(cf.path, cf.hash);
     }
 
-    // 1. Delete files that are in current workspace but not in target (leaving ignored dirs intact)
+    // E1: Pre-flight type-conflict check and object pre-load before modifying any working file.
     std::error_code ec;
+    for (const auto& te : target_entries) {
+        const auto full = project_root / std::filesystem::path(te.path);
+        if (std::filesystem::is_directory(full, ec)) {
+            return core::make_error(core::ErrorCode::InvalidArgument,
+                                    "Cannot restore file over existing directory: " + te.path);
+        }
+        // Check that no parent component of te.path is currently a regular file.
+        std::filesystem::path parent = std::filesystem::path(te.path).parent_path();
+        while (!parent.empty()) {
+            const auto pfull = project_root / parent;
+            if (std::filesystem::is_regular_file(pfull, ec)) {
+                return core::make_error(core::ErrorCode::InvalidArgument,
+                                        "Cannot restore under existing file: " + parent.string());
+            }
+            parent = parent.parent_path();
+        }
+    }
+
+    // E14: Write restore journal and pre-fetch all required blobs into memory/staging first.
+    const auto zwirl_dir = project_root / ".zwirl";
+    const auto journal_path = zwirl_dir / "restore_journal.json";
+    {
+        std::ofstream jout(journal_path, std::ios::trunc);
+        if (jout.is_open()) {
+            jout << "{\"in_progress\":true,\"target_files\":" << target_entries.size() << "}\n";
+            jout.flush();
+        }
+    }
+
+    struct PendingWrite {
+        std::filesystem::path full;
+        std::vector<std::byte> bytes;
+        bool executable{false};
+    };
+    std::vector<PendingWrite> pending_writes;
+    for (const auto& te : target_entries) {
+        const auto full = project_root / std::filesystem::path(te.path);
+        auto it = current_map.find(te.path);
+        if (it != current_map.end() && it->second == te.hash && std::filesystem::exists(full, ec)) {
+            continue;
+        }
+        auto bytes_res = objects.get_bytes(te.hash);
+        if (!bytes_res) return bytes_res.error();
+        PendingWrite pw;
+        pw.full = full;
+        pw.bytes = std::move(bytes_res.value());
+        pw.executable = (te.mode & 0111u) != 0;
+        pending_writes.push_back(std::move(pw));
+    }
+
+    // 1. Delete files that are in current workspace but not in target (leaving ignored dirs intact)
     for (const auto& cf : current_files) {
         if (target_map.find(cf.path) == target_map.end()) {
             const auto full = project_root / std::filesystem::path(cf.path);
@@ -574,41 +625,39 @@ core::Result<void> write_tree_to_disk(const std::filesystem::path& project_root,
         }
     }
 
-    // 2. Write only differing or missing files
-    for (const auto& te : target_entries) {
-        const auto full = project_root / std::filesystem::path(te.path);
-        auto it = current_map.find(te.path);
-        if (it != current_map.end() && it->second == te.hash && std::filesystem::exists(full, ec)) {
-            continue;
-        }
-
-        auto bytes_res = objects.get_bytes(te.hash);
-        if (!bytes_res) return bytes_res.error();
-
-        if (full.has_parent_path()) {
-            std::filesystem::create_directories(full.parent_path(), ec);
+    // 2. Write only differing or missing files and restore executable mode (R1)
+    for (const auto& pw : pending_writes) {
+        if (pw.full.has_parent_path()) {
+            std::filesystem::create_directories(pw.full.parent_path(), ec);
             if (ec) {
                 return core::make_error(core::ErrorCode::IoError,
                                         "Failed to create parent dir: " + ec.message());
             }
         }
 
-        std::ofstream out(full, std::ios::binary | std::ios::trunc);
+        std::ofstream out(pw.full, std::ios::binary | std::ios::trunc);
         if (!out) {
             return core::make_error(core::ErrorCode::IoError,
-                                    "Failed to write file: " + full.string());
+                                    "Failed to write file: " + pw.full.string());
         }
-        const auto& bytes = bytes_res.value();
-        if (!bytes.empty()) {
-            out.write(reinterpret_cast<const char*>(bytes.data()),
-                      static_cast<std::streamsize>(bytes.size()));
+        if (!pw.bytes.empty()) {
+            out.write(reinterpret_cast<const char*>(pw.bytes.data()),
+                      static_cast<std::streamsize>(pw.bytes.size()));
         }
         out.flush();
         if (!out) {
             return core::make_error(core::ErrorCode::IoError,
-                                    "Failed to flush file: " + full.string());
+                                    "Failed to flush file: " + pw.full.string());
+        }
+        if (pw.executable) {
+            std::filesystem::permissions(
+                pw.full,
+                std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec |
+                    std::filesystem::perms::others_exec,
+                std::filesystem::perm_options::add, ec);
         }
     }
+    std::filesystem::remove(journal_path, ec);
     return core::ok();
 }
 

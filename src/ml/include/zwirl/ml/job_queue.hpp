@@ -15,6 +15,7 @@ namespace zwirl::ml {
 
 enum class JobStatus {
     Queued,
+    Blocked,
     Running,
     Succeeded,
     Failed,
@@ -32,6 +33,8 @@ struct ResourcePool {
 
 struct JobSubmitRequest {
     std::string command;
+    std::vector<std::string> command_args;
+    bool use_shell{false};
     std::string name;
     int priority{0};
     std::uint32_t gpus_required{1};
@@ -45,6 +48,8 @@ struct JobSubmitRequest {
 struct JobRecord {
     std::string job_id;
     std::string command;
+    std::vector<std::string> command_args;
+    bool use_shell{false};
     std::string name;
     int priority{0};
     std::uint32_t gpus_required{1};
@@ -63,6 +68,9 @@ struct JobRecord {
     std::uint64_t started_at_ms{0};
     std::uint64_t finished_at_ms{0};
     std::uint64_t next_run_at_ms{0};
+    std::int64_t worker_pid{0};
+    std::int64_t child_pid{0};
+    std::uint64_t heartbeat_ms{0};
 };
 
 class JobQueue {

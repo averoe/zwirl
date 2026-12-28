@@ -77,7 +77,7 @@ core::Result<void> ArtifactStore::open(const std::filesystem::path& zwirl_dir) {
         return core::Error{core::ErrorCode::IoError, err};
     }
     sqlite3_exec(db_, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr);
-    sqlite3_exec(db_, "PRAGMA busy_timeout=5000;", nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "PRAGMA busy_timeout=15000;", nullptr, nullptr, nullptr);
     return ensure_schema();
 }
 
@@ -186,48 +186,70 @@ core::Result<ArtifactRecord> ArtifactStore::log_artifact(const std::string& run_
     const std::string manifest_str = manifest.dump();
     const std::string content_hash = core::Blake3Hash::from_string(manifest_str).hex();
 
-    // Check if latest version already has identical content_hash.
+    // Atomically resolve version and insert inside BEGIN IMMEDIATE with retry on SQLITE_BUSY/LOCKED.
     std::uint32_t next_ver = 1;
-    {
-        sqlite3_stmt* stmt = nullptr;
-        const char* q =
-            "SELECT version, content_hash, kind, run_id, total_bytes, created_at_ms, metadata_json "
-            "FROM ml_artifacts WHERE name=?1 ORDER BY version DESC LIMIT 1;";
-        if (sqlite3_prepare_v2(db_, q, -1, &stmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_text(stmt, 1, name.c_str(), -1, SQLITE_TRANSIENT);
-            if (sqlite3_step(stmt) == SQLITE_ROW) {
-                auto latest_ver = static_cast<std::uint32_t>(sqlite3_column_int(stmt, 0));
-                std::string latest_hash =
-                    reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-                if (latest_hash == content_hash) {
-                    ArtifactRecord rec;
-                    rec.name = name;
-                    rec.version = latest_ver;
-                    rec.kind = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
-                    rec.content_hash = latest_hash;
-                    rec.run_id = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
-                    rec.total_bytes = static_cast<std::uint64_t>(sqlite3_column_int64(stmt, 4));
-                    rec.created_at_ms = static_cast<std::uint64_t>(sqlite3_column_int64(stmt, 5));
-                    rec.metadata_json = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 6));
-                    rec.files = std::move(entries);
-                    sqlite3_finalize(stmt);
-                    return rec;
-                }
-                next_ver = latest_ver + 1;
-            }
-            sqlite3_finalize(stmt);
-        }
-    }
-
     const auto ts = now_ms();
-    {
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        char* beg_err = nullptr;
+        const int beg_rc = sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, &beg_err);
+        if (beg_rc == SQLITE_BUSY || beg_rc == SQLITE_LOCKED) {
+            if (beg_err) sqlite3_free(beg_err);
+            sqlite3_sleep(10 + attempt * 5);
+            continue;
+        }
+        if (beg_rc != SQLITE_OK) {
+            std::string msg = beg_err ? beg_err : sqlite3_errmsg(db_);
+            if (beg_err) sqlite3_free(beg_err);
+            return core::Error{core::ErrorCode::IoError, std::move(msg)};
+        }
+
+        std::optional<ArtifactRecord> dedup_rec;
+        next_ver = 1;
+        {
+            sqlite3_stmt* stmt = nullptr;
+            const char* q =
+                "SELECT version, content_hash, kind, run_id, total_bytes, created_at_ms, metadata_json "
+                "FROM ml_artifacts WHERE name=?1 ORDER BY version DESC LIMIT 1;";
+            if (sqlite3_prepare_v2(db_, q, -1, &stmt, nullptr) == SQLITE_OK) {
+                sqlite3_bind_text(stmt, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+                if (sqlite3_step(stmt) == SQLITE_ROW) {
+                    auto latest_ver = static_cast<std::uint32_t>(sqlite3_column_int(stmt, 0));
+                    std::string latest_hash =
+                        reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+                    if (latest_hash == content_hash) {
+                        ArtifactRecord rec;
+                        rec.name = name;
+                        rec.version = latest_ver;
+                        rec.kind = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+                        rec.content_hash = latest_hash;
+                        rec.run_id = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+                        rec.total_bytes = static_cast<std::uint64_t>(sqlite3_column_int64(stmt, 4));
+                        rec.created_at_ms = static_cast<std::uint64_t>(sqlite3_column_int64(stmt, 5));
+                        rec.metadata_json = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 6));
+                        rec.files = std::move(entries);
+                        dedup_rec = std::move(rec);
+                    } else {
+                        next_ver = latest_ver + 1;
+                    }
+                }
+                sqlite3_finalize(stmt);
+            }
+        }
+
+        if (dedup_rec.has_value()) {
+            sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+            return *dedup_rec;
+        }
+
         sqlite3_stmt* stmt = nullptr;
         const char* ins =
             "INSERT INTO ml_artifacts "
             "(name, version, kind, content_hash, run_id, total_bytes, created_at_ms, metadata_json, manifest_json) "
             "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);";
         if (sqlite3_prepare_v2(db_, ins, -1, &stmt, nullptr) != SQLITE_OK) {
-            return core::Error{core::ErrorCode::IoError, sqlite3_errmsg(db_)};
+            std::string err = sqlite3_errmsg(db_);
+            sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+            return core::Error{core::ErrorCode::IoError, std::move(err)};
         }
         sqlite3_bind_text(stmt, 1, name.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(stmt, 2, static_cast<int>(next_ver));
@@ -238,11 +260,20 @@ core::Result<ArtifactRecord> ArtifactStore::log_artifact(const std::string& run_
         sqlite3_bind_int64(stmt, 7, static_cast<sqlite3_int64>(ts));
         sqlite3_bind_text(stmt, 8, metadata_json.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 9, manifest_str.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(stmt) != SQLITE_DONE) {
-            sqlite3_finalize(stmt);
-            return core::Error{core::ErrorCode::IoError, sqlite3_errmsg(db_)};
-        }
+        const int ins_rc = sqlite3_step(stmt);
+        std::string ins_err = (ins_rc != SQLITE_DONE) ? sqlite3_errmsg(db_) : std::string{};
         sqlite3_finalize(stmt);
+        if (ins_rc == SQLITE_BUSY || ins_rc == SQLITE_LOCKED) {
+            sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+            sqlite3_sleep(10 + attempt * 5);
+            continue;
+        }
+        if (ins_rc != SQLITE_DONE) {
+            sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+            return core::Error{core::ErrorCode::IoError, std::move(ins_err)};
+        }
+        sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+        break;
     }
 
     if (!run_id.empty()) {

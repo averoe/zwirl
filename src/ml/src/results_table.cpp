@@ -97,10 +97,28 @@ std::string csv_escape(const std::string& raw) {
     return out;
 }
 
+std::string markdown_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '|') out += "\\|";
+        else if (c == '\r') continue;
+        else if (c == '\n') out += " ";
+        else out.push_back(c);
+    }
+    return out;
+}
+
 std::string latex_escape(const std::string& s) {
     std::string out;
     for (char c : s) {
         switch (c) {
+            case '\\': out += "\\textbackslash{}"; break;
+            case '{': out += "\\{"; break;
+            case '}': out += "\\}"; break;
+            case '$': out += "\\$"; break;
+            case '~': out += "\\textasciitilde{}"; break;
+            case '^': out += "\\textasciicircum{}"; break;
             case '_': out += "\\_"; break;
             case '%': out += "\\%"; break;
             case '&': out += "\\&"; break;
@@ -111,15 +129,16 @@ std::string latex_escape(const std::string& s) {
     return out;
 }
 
-std::vector<std::string> parse_csv_line(const std::string& line) {
-    std::vector<std::string> fields;
+std::vector<std::vector<std::string>> parse_csv_rfc4180(const std::string& content) {
+    std::vector<std::vector<std::string>> rows;
+    std::vector<std::string> row;
     std::string cur;
     bool in_quotes = false;
-    for (std::size_t i = 0; i < line.size(); ++i) {
-        char c = line[i];
+    for (std::size_t i = 0; i < content.size(); ++i) {
+        char c = content[i];
         if (in_quotes) {
             if (c == '"') {
-                if (i + 1 < line.size() && line[i + 1] == '"') {
+                if (i + 1 < content.size() && content[i + 1] == '"') {
                     cur.push_back('"');
                     ++i;
                 } else {
@@ -132,15 +151,38 @@ std::vector<std::string> parse_csv_line(const std::string& line) {
             if (c == '"') {
                 in_quotes = true;
             } else if (c == ',') {
-                fields.push_back(cur);
+                row.push_back(cur);
                 cur.clear();
-            } else if (c != '\r') {
+            } else if (c == '\r') {
+                continue;
+            } else if (c == '\n') {
+                row.push_back(cur);
+                cur.clear();
+                rows.push_back(std::move(row));
+                row.clear();
+            } else {
                 cur.push_back(c);
             }
         }
     }
-    fields.push_back(cur);
-    return fields;
+    if (!cur.empty() || !row.empty()) {
+        row.push_back(cur);
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+double student_t_95(std::size_t n) {
+    // Two-tailed 95% t critical values for df = n - 1.
+    static constexpr double kT95[] = {
+        12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+        2.201,  2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+        2.080,  2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
+    };
+    if (n <= 1) return 0.0;
+    const std::size_t df = n - 1;
+    if (df <= 30) return kT95[df - 1];
+    return 1.96;
 }
 
 bool eval_single_predicate(const TableRow& row, const std::string& pred) {
@@ -725,8 +767,9 @@ std::vector<SeedStats> ResultsTable::compute_seed_stats(const std::vector<TableR
             }
             s.stddev = std::sqrt(sq / static_cast<double>(vals.size() - 1));
             double se = s.stddev / std::sqrt(static_cast<double>(vals.size()));
-            s.ci95_low = s.mean - 1.96 * se;
-            s.ci95_high = s.mean + 1.96 * se;
+            double tcrit = student_t_95(vals.size());
+            s.ci95_low = s.mean - tcrit * se;
+            s.ci95_high = s.mean + tcrit * se;
         } else {
             s.stddev = 0.0;
             s.ci95_low = s.mean;
@@ -759,7 +802,7 @@ std::string ResultsTable::export_csv(const ResultsTableView& view) {
 std::string ResultsTable::export_markdown(const ResultsTableView& view) {
     std::ostringstream oss;
     oss << "|";
-    for (const auto& c : view.columns) oss << " " << c << " |";
+    for (const auto& c : view.columns) oss << " " << markdown_escape(c) << " |";
     oss << "\n|";
     for (std::size_t i = 0; i < view.columns.size(); ++i) oss << " --- |";
     oss << "\n";
@@ -767,7 +810,7 @@ std::string ResultsTable::export_markdown(const ResultsTableView& view) {
         oss << "|";
         for (const auto& c : view.columns) {
             auto it = r.cells.find(c);
-            oss << " " << (it != r.cells.end() ? it->second.value : "") << " |";
+            oss << " " << markdown_escape(it != r.cells.end() ? it->second.value : "") << " |";
         }
         oss << "\n";
     }
@@ -855,12 +898,11 @@ core::Result<std::size_t> ResultsTable::import_csv(RunManager& mgr,
     if (db_ == nullptr) {
         return core::Error{core::ErrorCode::InvalidArgument, "ResultsTable not open"};
     }
-    std::istringstream iss(csv_content);
-    std::string header_line;
-    if (!std::getline(iss, header_line)) {
+    auto rows = parse_csv_rfc4180(csv_content);
+    if (rows.empty()) {
         return core::Error{core::ErrorCode::InvalidArgument, "Empty CSV"};
     }
-    auto headers = parse_csv_line(header_line);
+    const auto& headers = rows[0];
     std::size_t run_id_idx = std::string::npos;
     for (std::size_t i = 0; i < headers.size(); ++i) {
         if (trim(headers[i]) == "run_id") {
@@ -873,10 +915,9 @@ core::Result<std::size_t> ResultsTable::import_csv(RunManager& mgr,
     }
 
     std::size_t imported_cells = 0;
-    std::string line;
-    while (std::getline(iss, line)) {
-        if (trim(line).empty()) continue;
-        auto fields = parse_csv_line(line);
+    for (std::size_t r_idx = 1; r_idx < rows.size(); ++r_idx) {
+        const auto& fields = rows[r_idx];
+        if (fields.empty() || (fields.size() == 1 && trim(fields[0]).empty())) continue;
         if (run_id_idx >= fields.size()) continue;
         std::string run_id = trim(fields[run_id_idx]);
         if (run_id.empty()) continue;

@@ -101,7 +101,7 @@ std::string handle_ml_ipc(zwirl::agent::WorkspaceAgent& agent,
 
 int main(int argc, char** argv) {
     CLI::App app{"Zwirl — local-first ML experiment versioning, checkpointing, and reconstruction"};
-    app.set_version_flag("-V,--version", "0.2.1");
+    app.set_version_flag("-V,--version", "0.2.2");
 
     bool json_output = false;
     app.add_flag("--json", json_output, "Emit machine-readable JSON output");
@@ -214,10 +214,14 @@ int main(int argc, char** argv) {
     std::string report_out;
     std::string report_query;
     std::string report_sort;
+    std::string report_group_by;
+    std::string report_seed_metric;
     report_cmd->add_option("--format", report_format, "html | csv | md | latex")->default_val("html");
     report_cmd->add_option("-o,--output", report_out, "Output file path");
     report_cmd->add_option("--query", report_query, "Filter query (e.g. status=finished)");
     report_cmd->add_option("--sort", report_sort, "Sort column");
+    report_cmd->add_option("--group-by", report_group_by, "Group runs by param for seed statistics");
+    report_cmd->add_option("--seed-metric", report_seed_metric, "Metric column for seed statistics");
 
     auto* table_set_cmd = app.add_subcommand("table-set", "Set a manual/note cell on a run");
     std::string tset_run, tset_col, tset_val, tset_note;
@@ -231,11 +235,14 @@ int main(int argc, char** argv) {
     table_import_cmd->add_option("file", timport_file, "CSV file path")->required();
 
     auto* submit_cmd = app.add_subcommand("submit", "Submit a training job to the local GPU/resource queue");
-    std::string sub_cmd_str, sub_name, sub_after;
+    std::vector<std::string> sub_cmd_args;
+    std::string sub_name, sub_after;
     int sub_prio = 0;
     std::uint32_t sub_gpus = 1, sub_cpus = 1, sub_retries = 3;
     std::uint64_t sub_mem = 1024, sub_every = 0;
-    submit_cmd->add_option("command", sub_cmd_str, "Command to execute")->required();
+    bool sub_shell = false;
+    submit_cmd->add_option("command", sub_cmd_args, "Command and arguments to execute")->required();
+    submit_cmd->add_flag("--shell", sub_shell, "Execute command via system shell");
     submit_cmd->add_option("--name", sub_name, "Optional job name");
     submit_cmd->add_option("--priority", sub_prio, "Job priority (higher runs first)")->default_val(0);
     submit_cmd->add_option("--gpus", sub_gpus, "GPUs required")->default_val(1);
@@ -317,6 +324,20 @@ int main(int argc, char** argv) {
     std::string swn_id;
     sweep_next_cmd->add_option("sweep_id", swn_id, "Sweep ID")->required();
 
+    auto* sweep_report_cmd = app.add_subcommand("sweep-report", "Report trial objective value (or intermediate step)");
+    std::string swr_id;
+    std::uint32_t swr_trial = 0;
+    double swr_val = 0.0;
+    std::int64_t swr_step = -1;
+    sweep_report_cmd->add_option("sweep_id", swr_id, "Sweep ID")->required();
+    sweep_report_cmd->add_option("--trial", swr_trial, "Trial index")->required();
+    sweep_report_cmd->add_option("--value", swr_val, "Objective metric value")->required();
+    sweep_report_cmd->add_option("--step", swr_step, "Optional intermediate step for pruning")->default_val(-1);
+
+    auto* sweep_best_cmd = app.add_subcommand("sweep-best", "Print the best completed trial of a sweep");
+    std::string swb_id;
+    sweep_best_cmd->add_option("sweep_id", swb_id, "Sweep ID")->required();
+
     // 3. Save/Load/Checkpoint State & DAG Workspaces
     auto* save_cmd = app.add_subcommand("save", "Save a named state (code, dependencies, exec)");
     std::string save_msg;
@@ -348,12 +369,46 @@ int main(int argc, char** argv) {
     share_cmd->add_option("--hub", hub_dir_arg, "Hub directory or http://host:port");
     share_cmd->add_option("--token", hub_token, "Hub Bearer auth token");
 
+    auto* fetch_cmd = app.add_subcommand("fetch", "Fetch remote workspace snapshot from a hub without changing working files");
+    std::string fetch_ws_id;
+    fetch_cmd->add_option("--hub", hub_dir_arg, "Hub directory or http://host:port");
+    fetch_cmd->add_option("--token", hub_token, "Hub Bearer auth token");
+    fetch_cmd->add_option("--workspace", fetch_ws_id, "Remote workspace UUID (defaults to active workspace)");
+
+    auto* pull_cmd = app.add_subcommand("pull", "Fetch and merge remote workspace changes from a hub");
+    std::string pull_ws_id;
+    pull_cmd->add_option("--hub", hub_dir_arg, "Hub directory or http://host:port");
+    pull_cmd->add_option("--token", hub_token, "Hub Bearer auth token");
+    pull_cmd->add_option("--workspace", pull_ws_id, "Remote workspace UUID (defaults to active workspace)");
+
+    auto* audit_verify_cmd = app.add_subcommand("audit-verify", "Verify model registry audit hash chain");
+
+    auto* gc_cmd = app.add_subcommand("gc", "Garbage-collect unreferenced objects in the local store");
+
     app.require_subcommand(1);
     CLI11_PARSE(app, argc, argv);
 
-    const std::filesystem::path root = std::filesystem::absolute(path_arg);
+    std::filesystem::path root = std::filesystem::absolute(path_arg);
+    if (!*init_cmd && path_arg == ".") {
+        std::filesystem::path probe = root;
+        std::error_code pec;
+        while (!probe.empty()) {
+            if (std::filesystem::is_directory(probe / ".zwirl", pec)) {
+                root = probe;
+                break;
+            }
+            const auto parent = probe.parent_path();
+            if (parent == probe) break;
+            probe = parent;
+        }
+    }
 
     if (*init_cmd) {
+        std::error_code iec;
+        if (std::filesystem::exists(root / ".zwirl" / "config.toml", iec)) {
+            std::cout << "Project is already initialized in " << root.string() << "\n";
+            return 0;
+        }
         zwirl::agent::WorkspaceAgent agent(root);
         auto res = agent.init(owner);
         if (!res) {
@@ -761,6 +816,10 @@ int main(int argc, char** argv) {
     }
 
     if (*gate_cmd) {
+        if (gate_tol < 0.0) {
+            std::cerr << "Error: --tolerance must be non-negative (got " << gate_tol << ")\n";
+            return 1;
+        }
         if (gate_dir != "min" && gate_dir != "max") {
             std::cerr << "Error: invalid --direction '" << gate_dir << "' (expected min|max)\n";
             return 1;
@@ -891,51 +950,96 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (*share_cmd) {
-        const bool is_http = (hub_dir_arg.rfind("http://", 0) == 0 ||
-                              hub_dir_arg.rfind("https://", 0) == 0);
-        if (is_http) {
-            std::string rest = (hub_dir_arg.rfind("https://", 0) == 0)
-                                   ? hub_dir_arg.substr(8)
-                                   : hub_dir_arg.substr(7);
-            auto slash = rest.find('/');
-            if (slash != std::string::npos) rest = rest.substr(0, slash);
-            std::string host = rest;
-            std::uint16_t port = (hub_dir_arg.rfind("https://", 0) == 0) ? 443 : 80;
-            auto colon = rest.rfind(':');
-            if (colon != std::string::npos) {
-                host = rest.substr(0, colon);
-                try {
-                    port = static_cast<std::uint16_t>(std::stoul(rest.substr(colon + 1)));
-                } catch (...) {
-                    std::cerr << "Error: invalid hub port in '" << hub_dir_arg << "'\n";
-                    return 1;
+    if (*share_cmd || *fetch_cmd || *pull_cmd) {
+        auto run_with_hub = [&](auto&& fn) -> int {
+            const bool is_http = (hub_dir_arg.rfind("http://", 0) == 0 ||
+                                  hub_dir_arg.rfind("https://", 0) == 0);
+            if (is_http) {
+                std::string rest = (hub_dir_arg.rfind("https://", 0) == 0)
+                                       ? hub_dir_arg.substr(8)
+                                       : hub_dir_arg.substr(7);
+                auto slash = rest.find('/');
+                if (slash != std::string::npos) rest = rest.substr(0, slash);
+                std::string host = rest;
+                std::uint16_t port = (hub_dir_arg.rfind("https://", 0) == 0) ? 443 : 80;
+                auto colon = rest.rfind(':');
+                if (colon != std::string::npos) {
+                    host = rest.substr(0, colon);
+                    try {
+                        port = static_cast<std::uint16_t>(std::stoul(rest.substr(colon + 1)));
+                    } catch (...) {
+                        std::cerr << "Error: invalid hub port in '" << hub_dir_arg << "'\n";
+                        return 1;
+                    }
                 }
+                zwirl::sync::HttpSyncHub http_hub(host, port, hub_token);
+                return fn(http_hub);
             }
-            zwirl::sync::HttpSyncHub http_hub(host, port, hub_token);
-            auto res = zwirl::sync::SyncEngine::sync_workspace(agent, http_hub);
-            if (!res) {
-                std::cerr << "Error: " << res.error().message << "\n";
+            const std::filesystem::path hpath =
+                hub_dir_arg.empty() ? (root / ".zwirl" / "hub")
+                                    : std::filesystem::absolute(hub_dir_arg);
+            zwirl::sync::LocalHub hub(hpath);
+            auto hub_init = hub.init();
+            if (!hub_init) {
+                std::cerr << "Error: " << hub_init.error().message << "\n";
                 return 1;
             }
-            std::cout << (res.value().synced ? "Synced" : "Sync paused (conflicts)") << "\n";
-            return res.value().synced ? 0 : 1;
+            return fn(hub);
+        };
+
+        if (*share_cmd) {
+            return run_with_hub([&](zwirl::sync::SyncHub& hub) -> int {
+                auto res = zwirl::sync::SyncEngine::sync_workspace(agent, hub);
+                if (!res) {
+                    std::cerr << "Error: " << res.error().message << "\n";
+                    return 1;
+                }
+                std::cout << (res.value().synced ? "Synced" : "Sync paused (conflicts)") << "\n";
+                return res.value().synced ? 0 : 1;
+            });
         }
-        const std::filesystem::path hpath =
-            hub_dir_arg.empty() ? (root / ".zwirl" / "hub") : std::filesystem::absolute(hub_dir_arg);
-        zwirl::sync::LocalHub hub(hpath);
-        auto hub_init = hub.init();
-        if (!hub_init) {
-            std::cerr << "Error: " << hub_init.error().message << "\n";
-            return 1;
+
+        const std::string target_ws_str = *fetch_cmd ? fetch_ws_id : pull_ws_id;
+        zwirl::core::UuidV7 target_ws = agent.config().active_workspace_id;
+        if (!target_ws_str.empty()) {
+            auto parsed_ws = zwirl::core::UuidV7::parse(target_ws_str);
+            if (!parsed_ws) {
+                std::cerr << "Error: invalid workspace UUID: " << target_ws_str << "\n";
+                return 1;
+            }
+            target_ws = parsed_ws.value();
         }
-        auto res = zwirl::sync::SyncEngine::sync_workspace(agent, hub);
-        if (!res) {
-            std::cerr << "Error: " << res.error().message << "\n";
-            return 1;
-        }
-        std::cout << (res.value().synced ? "Synced" : "Sync paused (conflicts)") << "\n";
-        return res.value().synced ? 0 : 1;
+
+        return run_with_hub([&](zwirl::sync::SyncHub& hub) -> int {
+            auto snap_res = zwirl::sync::SyncEngine::fetch(agent, hub, target_ws);
+            if (!snap_res) {
+                std::cerr << "Error: " << snap_res.error().message << "\n";
+                return 1;
+            }
+            if (*fetch_cmd) {
+                std::cout << "Fetched " << snap_res.value().id.prefixed() << "\n";
+                return 0;
+            }
+            auto ws_rec = agent.db().get_workspace(agent.config().active_workspace_id);
+            zwirl::core::Blake3Hash base_id{};
+            if (ws_rec && ws_rec.value().has_value()) {
+                if (ws_rec.value()->synced_head.has_value()) {
+                    base_id = *ws_rec.value()->synced_head;
+                } else if (ws_rec.value()->local_head.has_value()) {
+                    base_id = *ws_rec.value()->local_head;
+                }
+            }
+            auto pull_res = zwirl::sync::SyncEngine::pull(
+                agent, hub, snap_res.value().id, base_id);
+            if (!pull_res) {
+                std::cerr << "Error: " << pull_res.error().message << "\n";
+                return 1;
+            }
+            std::cout << (pull_res.value().had_conflicts
+                              ? "Pulled with conflicts\n"
+                              : "Pulled " + snap_res.value().id.prefixed() + "\n");
+            return pull_res.value().had_conflicts ? 1 : 0;
+        });
     }
 
     if (*table_set_cmd) {
@@ -1004,6 +1108,10 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        std::vector<zwirl::ml::SeedStats> seed_stats;
+        if (!report_group_by.empty()) {
+            seed_stats = tbl.compute_seed_stats(view_res.value().rows, report_group_by, report_seed_metric);
+        }
         std::string rendered;
         if (report_format == "csv") {
             rendered = zwirl::ml::ResultsTable::export_csv(view_res.value());
@@ -1012,7 +1120,8 @@ int main(int argc, char** argv) {
         } else if (report_format == "latex") {
             rendered = zwirl::ml::ResultsTable::export_latex(view_res.value());
         } else {
-            rendered = zwirl::ml::ResultsTable::export_html_report(view_res.value());
+            rendered = zwirl::ml::ResultsTable::export_html_report(
+                view_res.value(), "Zwirl ML Experiment Report", seed_stats);
         }
         if (report_out.empty()) {
             std::cout << rendered;
@@ -1042,7 +1151,12 @@ int main(int argc, char** argv) {
                       << " GPUs and may remain queued if local pool is smaller.\n";
         }
         zwirl::ml::JobSubmitRequest req;
-        req.command = sub_cmd_str;
+        req.command_args = sub_cmd_args;
+        req.use_shell = sub_shell;
+        for (std::size_t i = 0; i < sub_cmd_args.size(); ++i) {
+            if (i > 0) req.command += ' ';
+            req.command += sub_cmd_args[i];
+        }
         req.name = sub_name;
         req.priority = sub_prio;
         req.gpus_required = sub_gpus;
@@ -1075,11 +1189,13 @@ int main(int argc, char** argv) {
             }
             if (!ran.value().has_value()) {
                 std::cout << "No eligible queued jobs.\n";
-            } else {
-                std::cout << "Job " << ran.value()->job_id << " finished with status "
-                          << zwirl::ml::job_status_to_string(ran.value()->status) << "\n";
+                return 0;
             }
-            return 0;
+            const auto& finished_job = *ran.value();
+            std::cout << "Job " << finished_job.job_id << " finished with status "
+                      << zwirl::ml::job_status_to_string(finished_job.status) << "\n";
+            if (finished_job.status == zwirl::ml::JobStatus::Succeeded) return 0;
+            return (finished_job.exit_code != 0) ? finished_job.exit_code : 1;
         }
         auto jobs = jq.list_jobs();
         if (!jobs) return 1;
@@ -1208,9 +1324,79 @@ int main(int argc, char** argv) {
             std::cerr << "Error: " << r.error().message << "\n";
             return 1;
         }
+        zwirl::ml::ArtifactStore art_store;
+        if (art_store.open(root / ".zwirl").ok()) {
+            auto art_res = art_store.get_artifact(r.value().artifact_ref);
+            if (!art_res) {
+                std::cerr << "Error: model artifact missing: " << r.value().artifact_ref << "\n";
+                return 1;
+            }
+            for (const auto& f : art_res.value().files) {
+                const auto blob = root / ".zwirl" / "artifacts" / "blobs" / f.sha256;
+                std::error_code ec;
+                if (!std::filesystem::exists(blob, ec) ||
+                    std::filesystem::file_size(blob, ec) != f.size_bytes) {
+                    std::cerr << "Error: corrupt or missing model blob for " << r.value().artifact_ref
+                              << " (" << f.rel_path << ")\n";
+                    return 1;
+                }
+            }
+        }
         std::cout << r.value().model_name << ":v" << r.value().version
                   << " stage=" << zwirl::ml::model_stage_to_string(r.value().stage)
                   << " run=" << r.value().run_id << "\n";
+        return 0;
+    }
+
+    if (*audit_verify_cmd) {
+        zwirl::ml::ModelRegistry reg;
+        if (auto r = reg.open(root / ".zwirl"); !r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
+        }
+        auto v = reg.verify_audit_chain();
+        if (!v) {
+            std::cerr << "Error: " << v.error().message << "\n";
+            return 1;
+        }
+        std::cout << (v.value() ? "Audit chain OK\n" : "Audit chain TAMPERED\n");
+        return v.value() ? 0 : 1;
+    }
+
+    if (*gc_cmd) {
+        auto live_res = agent.db().list_all_snapshots();
+        if (!live_res) {
+            std::cerr << "Error: " << live_res.error().message << "\n";
+            return 1;
+        }
+        std::set<std::string> keep;
+        for (const auto& s : live_res.value()) {
+            keep.insert(s.tree.hex());
+            auto tb = agent.objects().get_bytes(s.tree);
+            if (tb) {
+                auto tree = zwirl::core::TreeObject::deserialize(tb.value());
+                if (tree) {
+                    for (const auto& e : tree.value().entries) {
+                        keep.insert(e.hash.hex());
+                    }
+                }
+            }
+        }
+        std::size_t removed = 0;
+        std::error_code ec;
+        for (const auto& entry :
+             std::filesystem::recursive_directory_iterator(root / ".zwirl" / "objects", ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            const std::string shard = entry.path().parent_path().filename().string();
+            const std::string rest = entry.path().filename().string();
+            if (shard.size() == 2 && rest.size() == 62) {
+                const std::string hex = shard + rest;
+                if (keep.find(hex) == keep.end()) {
+                    if (std::filesystem::remove(entry.path(), ec)) ++removed;
+                }
+            }
+        }
+        std::cout << "Garbage collected " << removed << " unreferenced objects\n";
         return 0;
     }
 
@@ -1301,6 +1487,46 @@ int main(int argc, char** argv) {
         } else {
             std::cout << "Trial #" << r.value()->trial_index << ": " << r.value()->params_json << "\n";
         }
+        return 0;
+    }
+
+    if (*sweep_report_cmd) {
+        zwirl::ml::SweepController sw;
+        if (auto r = sw.open(root / ".zwirl"); !r) return 1;
+        if (swr_step >= 0) {
+            auto r = sw.report_intermediate(
+                swr_id, swr_trial, static_cast<std::uint64_t>(swr_step), swr_val);
+            if (!r) {
+                std::cerr << "Error: " << r.error().message << "\n";
+                return 1;
+            }
+            std::cout << (r.value() ? "PRUNE\n" : "CONTINUE\n");
+            return 0;
+        }
+        auto r = sw.complete_trial(swr_id, swr_trial, swr_val);
+        if (!r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
+        }
+        std::cout << "Recorded trial #" << swr_trial << " = " << swr_val << "\n";
+        return 0;
+    }
+
+    if (*sweep_best_cmd) {
+        zwirl::ml::SweepController sw;
+        if (auto r = sw.open(root / ".zwirl"); !r) return 1;
+        auto r = sw.best_trial(swb_id);
+        if (!r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
+        }
+        if (!r.value().has_value()) {
+            std::cout << "No completed trials in sweep '" << swb_id << "'\n";
+            return 0;
+        }
+        std::cout << "Best trial #" << r.value()->trial_index
+                  << " value=" << r.value()->objective_value
+                  << " params=" << r.value()->params_json << "\n";
         return 0;
     }
 

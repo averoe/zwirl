@@ -4,12 +4,39 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zwirl"
-version = "0.2.1"
-description = "Local-first ML experiment versioning, crash-safe checkpointing, and reconstruction"
+version = "0.2.2"
+description = "Local first, offline first ML experiment versioning, crash safe checkpointing, and state reconstruction"
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "Apache-2.0"}
+authors = [
+    {name = "Amaan"}
+]
+keywords = ["machine-learning", "experiment-tracking", "checkpointing", "reproducibility", "mlops", "pytorch"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/averoe/Zwirl"
+Repository = "https://github.com/averoe/Zwirl"
+Documentation = "https://github.com/averoe/Zwirl/blob/main/Documentation.md"
+Issues = "https://github.com/averoe/Zwirl/issues"
 
 [project.scripts]
 zwirl = "zwirl._cli:main"

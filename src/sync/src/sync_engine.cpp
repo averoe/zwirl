@@ -144,6 +144,22 @@ core::Result<SyncResult> SyncEngine::sync_workspace(
     auto events_res = agent.db().list_events(ws.id, uploaded_seq);
     if (!events_res) return events_res.error();
     if (!events_res.value().empty()) {
+        std::vector<core::Blake3Hash> event_objs;
+        for (const auto& ev : events_res.value()) {
+            for (const auto& oh : ev.objects) {
+                event_objs.push_back(oh);
+            }
+        }
+        if (!event_objs.empty()) {
+            auto missing_ev = hub.want_objects(event_objs);
+            if (!missing_ev) return missing_ev.error();
+            for (const auto& mh : missing_ev.value()) {
+                auto bytes = agent.objects().get_bytes(mh);
+                if (!bytes) return bytes.error();
+                auto put = hub.put_object(mh, bytes.value());
+                if (!put) return put.error();
+            }
+        }
         auto push_res = hub.push_events(events_res.value());
         if (!push_res) return push_res.error();
         const std::uint64_t max_local_seq = events_res.value().back().seq;

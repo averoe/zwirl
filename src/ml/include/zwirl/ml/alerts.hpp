@@ -87,6 +87,9 @@ public:
     core::Result<std::size_t> deliver_pending(const TransportFn& transport,
                                               std::uint64_t now_override_ms = 0);
 
+    /// Built-in transport supporting HTTP webhooks (Slack/Discord/Teams/Webhook), Command, and Desktop.
+    static bool default_transport(const AlertEvent& ev, std::string& err_out);
+
     /// Redacts any secret-looking tokens or webhook credentials before logging/exporting.
     static std::string redact_secrets(const std::string& text);
     static std::string sign_payload_hex(const std::string& payload, const std::string& secret);

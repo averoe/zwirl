@@ -193,7 +193,11 @@ TEST(MlStages7To10, ReconstructAtStepAndRatings) {
     auto rep = zwirl::ml::ReconstructEngine::resume_state(
         mgr, tmp.path, tmp.path / ".zwirl", run.value().run_id + "@5");
     ASSERT_TRUE(rep.ok());
-    EXPECT_EQ(rep.value().rating, zwirl::ml::ReproRating::ExactSetup);
+    EXPECT_TRUE(rep.value().code_restored);
+    EXPECT_TRUE(rep.value().checkpoint_valid);
+    EXPECT_FALSE(rep.value().env_matched);
+    EXPECT_FALSE(rep.value().data_matched);
+    EXPECT_EQ(rep.value().rating, zwirl::ml::ReproRating::Degraded);
     EXPECT_TRUE(std::filesystem::exists(rep.value().workspace_dir / "reconstruct_report.json"));
 }
 

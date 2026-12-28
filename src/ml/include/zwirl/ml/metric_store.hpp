@@ -46,6 +46,10 @@ public:
     [[nodiscard]] core::Result<std::vector<MetricPoint>> read_series(
         std::string_view run_id, std::string_view series_name) const;
 
+    /// Reads all valid points directly from a segment file path.
+    [[nodiscard]] core::Result<std::vector<MetricPoint>> read_series_file(
+        const std::filesystem::path& path) const;
+
     /// Downsamples a series to at most `max_points` using min-max bucket preservation.
     [[nodiscard]] core::Result<std::vector<MetricPoint>> read_downsampled(
         std::string_view run_id, std::string_view series_name, std::size_t max_points) const;
@@ -57,6 +61,10 @@ public:
     /// Repairs any torn tail records in a segment file, returning bytes truncated.
     [[nodiscard]] core::Result<std::size_t> repair_series(
         std::string_view run_id, std::string_view series_name);
+
+    /// Repairs any torn tail records directly in a segment file path.
+    [[nodiscard]] core::Result<std::size_t> repair_series_file(
+        const std::filesystem::path& path);
 
 private:
     std::filesystem::path metrics_dir_;

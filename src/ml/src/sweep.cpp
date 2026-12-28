@@ -109,6 +109,10 @@ core::Result<void> SweepController::create_sweep(const std::string& sweep_id,
         return core::make_error(core::ErrorCode::InvalidArgument,
                                 "Invalid sweep direction (expected 'min' or 'max'): " + direction);
     }
+    if (space.empty()) {
+        return core::make_error(core::ErrorCode::InvalidArgument,
+                                "Sweep space must contain at least one parameter");
+    }
     for (const auto& p : space) {
         if (p.name.empty()) {
             return core::make_error(core::ErrorCode::InvalidArgument,
@@ -137,6 +141,31 @@ core::Result<void> SweepController::create_sweep(const std::string& sweep_id,
                       {"high", p.high},
                       {"choices", p.choices}});
     }
+    std::string sj_str = sj.dump();
+    {
+        sqlite3_stmt* chk = nullptr;
+        if (sqlite3_prepare_v2(
+                db_, "SELECT metric_key, direction, space_json FROM ml_sweeps WHERE sweep_id=?1;",
+                -1, &chk, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(chk, 1, sweep_id.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(chk) == SQLITE_ROW) {
+                const std::string ex_metric =
+                    reinterpret_cast<const char*>(sqlite3_column_text(chk, 0));
+                const std::string ex_dir =
+                    reinterpret_cast<const char*>(sqlite3_column_text(chk, 1));
+                const std::string ex_space =
+                    reinterpret_cast<const char*>(sqlite3_column_text(chk, 2));
+                sqlite3_finalize(chk);
+                if (ex_metric != metric_key || ex_dir != direction || ex_space != sj_str) {
+                    return core::make_error(
+                        core::ErrorCode::InvalidArgument,
+                        "Sweep '" + sweep_id + "' already exists with a different configuration");
+                }
+                return {};
+            }
+            sqlite3_finalize(chk);
+        }
+    }
     sqlite3_stmt* stmt = nullptr;
     const char* ins =
         "INSERT OR IGNORE INTO ml_sweeps (sweep_id, metric_key, direction, space_json, max_trials, created_at_ms) "
@@ -144,7 +173,6 @@ core::Result<void> SweepController::create_sweep(const std::string& sweep_id,
     if (sqlite3_prepare_v2(db_, ins, -1, &stmt, nullptr) != SQLITE_OK) {
         return core::make_error(core::ErrorCode::IoError, sqlite3_errmsg(db_));
     }
-    std::string sj_str = sj.dump();
     sqlite3_bind_text(stmt, 1, sweep_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, metric_key.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 3, direction.c_str(), -1, SQLITE_TRANSIENT);

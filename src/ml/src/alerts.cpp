@@ -4,9 +4,26 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <iostream>
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
 #include <sstream>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include "zwirl/core/hash.hpp"
 
@@ -420,6 +437,159 @@ core::Result<std::size_t> AlertManager::deliver_pending(const TransportFn& trans
         }
     }
     return delivered;
+}
+
+bool AlertManager::default_transport(const AlertEvent& ev, std::string& err_out) {
+    if (ev.sink == AlertSink::Desktop) {
+        std::cerr << "[zwirl-alert] " << ev.payload_json << "\n";
+        return true;
+    }
+    if (ev.sink == AlertSink::Command) {
+        if (ev.target_ref.empty()) {
+            err_out = "empty command target";
+            return false;
+        }
+        const int rc = std::system(ev.target_ref.c_str());
+        if (rc != 0) err_out = "command exited with " + std::to_string(rc);
+        return rc == 0;
+    }
+    if (ev.sink == AlertSink::Smtp) {
+        err_out = "SMTP relay transport not configured";
+        return false;
+    }
+
+    // Webhook / Slack / Discord / Teams: resolve target_ref (or env var if target_ref starts with '$')
+    std::string url = ev.target_ref;
+    if (!url.empty() && url.front() == '$') {
+        const char* env_v = std::getenv(url.substr(1).c_str());
+        if (env_v != nullptr) url = env_v;
+    }
+    if (url.rfind("http://", 0) != 0) {
+        err_out = url.rfind("https://", 0) == 0
+                      ? "HTTPS webhook requires TLS proxy or http:// endpoint"
+                      : "Invalid webhook target URL";
+        return false;
+    }
+
+    std::string rest = url.substr(7);
+    std::string path = "/";
+    const auto slash = rest.find('/');
+    if (slash != std::string::npos) {
+        path = rest.substr(slash);
+        rest = rest.substr(0, slash);
+    }
+    std::string host = rest;
+    std::string port = "80";
+    const auto colon = rest.rfind(':');
+    if (colon != std::string::npos) {
+        host = rest.substr(0, colon);
+        port = rest.substr(colon + 1);
+    }
+
+    std::string body = ev.payload_json;
+    if (ev.sink == AlertSink::Slack || ev.sink == AlertSink::Teams) {
+        body = nlohmann::json{{"text", ev.payload_json}}.dump();
+    } else if (ev.sink == AlertSink::Discord) {
+        body = nlohmann::json{{"content", ev.payload_json}}.dump();
+    }
+
+#ifdef _WIN32
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        err_out = "WSAStartup failed";
+        return false;
+    }
+#endif
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    if (::getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || res == nullptr) {
+        err_out = "Failed to resolve webhook host";
+        return false;
+    }
+
+#ifdef _WIN32
+    SOCKET sock = INVALID_SOCKET;
+#else
+    int sock = -1;
+#endif
+    for (auto* p = res; p != nullptr; p = p->ai_next) {
+        sock = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+#ifdef _WIN32
+        if (sock == INVALID_SOCKET) continue;
+        DWORD tv = 5000;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+        if (sock < 0) continue;
+        timeval tv{5, 0};
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+        if (::connect(sock, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) {
+            break;
+        }
+#ifdef _WIN32
+        ::closesocket(sock);
+        sock = INVALID_SOCKET;
+#else
+        ::close(sock);
+        sock = -1;
+#endif
+    }
+    ::freeaddrinfo(res);
+
+#ifdef _WIN32
+    if (sock == INVALID_SOCKET) {
+#else
+    if (sock < 0) {
+#endif
+        err_out = "Failed to connect to webhook endpoint";
+        return false;
+    }
+
+    std::ostringstream req;
+    req << "POST " << path << " HTTP/1.1\r\n"
+        << "Host: " << host << ":" << port << "\r\n"
+        << "Content-Type: application/json\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "X-Zwirl-Signature: sha256=" << ev.signature_hmac << "\r\n"
+        << "Connection: close\r\n\r\n"
+        << body;
+    const std::string req_str = req.str();
+#ifdef _WIN32
+    const int sent = ::send(sock, req_str.data(), static_cast<int>(req_str.size()), 0);
+#else
+    const ssize_t sent = ::send(sock, req_str.data(), req_str.size(), 0);
+#endif
+    char rbuf[512];
+    std::string resp;
+    if (sent > 0) {
+#ifdef _WIN32
+        const int rn = ::recv(sock, rbuf, sizeof(rbuf) - 1, 0);
+#else
+        const ssize_t rn = ::recv(sock, rbuf, sizeof(rbuf) - 1, 0);
+#endif
+        if (rn > 0) resp.assign(rbuf, static_cast<std::size_t>(rn));
+    }
+#ifdef _WIN32
+    ::closesocket(sock);
+#else
+    ::close(sock);
+#endif
+
+    const auto sp = resp.find(' ');
+    if (sp == std::string::npos || resp.size() < sp + 4) {
+        err_out = "No HTTP status from webhook endpoint";
+        return false;
+    }
+    const int code = std::atoi(resp.substr(sp + 1, 3).c_str());
+    if (code < 200 || code >= 300) {
+        err_out = "Webhook HTTP status " + std::to_string(code);
+        return false;
+    }
+    return true;
 }
 
 }  // namespace zwirl::ml

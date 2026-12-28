@@ -34,3 +34,7 @@ target_link_libraries(zwirl_ml
         nlohmann_json::nlohmann_json
         spdlog::spdlog
 )
+
+if (WIN32)
+    target_link_libraries(zwirl_ml PRIVATE ws2_32)
+endif()

@@ -33,6 +33,12 @@ core::Result<ReconstructTarget> ReconstructEngine::resolve_spec(RunManager& mgr,
     if (at_pos != std::string::npos) {
         base = spec.substr(0, at_pos);
         std::string step_str = spec.substr(at_pos + 1);
+        if (step_str.empty() || step_str.front() == '-' ||
+            !std::all_of(step_str.begin(), step_str.end(),
+                         [](unsigned char c) { return std::isdigit(c) != 0; })) {
+            return core::Error{core::ErrorCode::InvalidArgument,
+                               "Invalid @step in reconstruct spec: " + spec};
+        }
         try {
             target.at_step = static_cast<std::uint64_t>(std::stoull(step_str));
         } catch (...) {
@@ -115,13 +121,30 @@ core::Result<ReconstructView> ReconstructEngine::inspect_state(
     }
 
     auto ckpts = mgr.list_checkpoints(view.run.run_id);
+    std::uint64_t max_recorded_step = 0;
+    bool has_steps = false;
+    for (const auto& m : view.metrics) {
+        if (m.count > 0 && m.last_step >= 0) {
+            max_recorded_step = std::max(max_recorded_step, static_cast<std::uint64_t>(m.last_step));
+            has_steps = true;
+        }
+    }
     if (ckpts.ok()) {
         for (const auto& c : ckpts.value()) {
+            if (c.step >= 0) {
+                max_recorded_step = std::max(max_recorded_step, static_cast<std::uint64_t>(c.step));
+                has_steps = true;
+            }
             if (!view.target.at_step.has_value() ||
                 (c.step >= 0 && static_cast<std::uint64_t>(c.step) <= *view.target.at_step)) {
                 view.checkpoints.push_back(c);
             }
         }
+    }
+    if (view.target.at_step.has_value() && has_steps && *view.target.at_step > max_recorded_step) {
+        return core::Error{core::ErrorCode::InvalidArgument,
+                           "Requested @step " + std::to_string(*view.target.at_step) +
+                               " exceeds max recorded step " + std::to_string(max_recorded_step)};
     }
 
     auto log_path = zwirl_dir / "runs" / view.run.run_id / "output.log";
@@ -214,32 +237,69 @@ core::Result<ReconstructReport> ReconstructEngine::resume_state(
         report.differences.push_back("Run has no recorded code snapshot");
     }
 
-    // 2. Environment layer.
+    // 2. Environment layer (D8: never mark matched unless recorded and verified).
     const std::string recorded_env_hash =
         core::Blake3Hash::from_string(view.run.env_json).hex();
     if (!view.run.env_json.empty() && view.run.env_json != "{}") {
-        if (current_env_hash.empty() || current_env_hash == recorded_env_hash ||
-            current_env_hash == view.run.env_json) {
-            report.env_matched = true;
+        auto env_j = nlohmann::json::parse(view.run.env_json, nullptr, false);
+        if (!current_env_hash.empty()) {
+            if (current_env_hash == recorded_env_hash || current_env_hash == view.run.env_json) {
+                report.env_matched = true;
+            } else {
+                report.differences.push_back("Environment differs from recorded run");
+            }
+        } else if (env_j.is_object() && env_j.contains("manifest") &&
+                   env_j.contains("manifest_hash")) {
+            const std::string manifest_name = env_j.value("manifest", "");
+            const std::string expected_mhash = env_j.value("manifest_hash", "");
+            const auto manifest_path = project_root / manifest_name;
+            if (manifest_name.empty() || expected_mhash.empty() ||
+                !std::filesystem::exists(manifest_path, ec)) {
+                report.differences.push_back("Environment manifest missing: " + manifest_name);
+            } else {
+                auto actual_h = core::Blake3Hash::from_file(manifest_path);
+                if (actual_h && actual_h.value().hex() == expected_mhash) {
+                    report.env_matched = true;
+                } else {
+                    report.differences.push_back("Environment manifest changed: " + manifest_name);
+                }
+            }
         } else {
-            report.differences.push_back("Environment differs from recorded run");
+            report.differences.push_back(
+                "Environment not checked (no verifiable environment lock or hash)");
         }
     } else {
-        report.differences.push_back("No recorded environment lock");
+        report.differences.push_back("Environment not checked (no recorded environment lock)");
     }
 
-    // 3. Data layer.
-    report.data_matched = current_data_hash.empty();
+    // 3. Data layer (D8: never mark matched unless a dataset fingerprint was recorded and verified).
+    if (!current_data_hash.empty()) {
+        auto run_j = nlohmann::json::parse(view.run.params_json, nullptr, false);
+        if (run_j.is_object() && run_j.contains("data_hash") &&
+            run_j.value("data_hash", "") == current_data_hash) {
+            report.data_matched = true;
+        } else {
+            report.differences.push_back("Data fingerprint differs or not recorded");
+        }
+    } else {
+        report.differences.push_back("Data not checked (no dataset fingerprint recorded)");
+    }
 
-    // 4. Checkpoint layer: pick latest checkpoint <= at_step and verify on disk or in ObjectStore.
+    // 4. Checkpoint layer: pick latest checkpoint <= at_step and verify hash + format (D4).
     for (auto it = view.checkpoints.rbegin(); it != view.checkpoints.rend(); ++it) {
-        if (std::filesystem::exists(it->path)) {
+        if (std::filesystem::exists(it->path, ec)) {
+            auto h_res = core::Blake3Hash::from_file(it->path);
+            if (!h_res || h_res.value() != it->hash) {
+                report.differences.push_back("Checkpoint hash mismatch: " + it->path);
+                continue;
+            }
             auto val = CheckpointValidator::validate(it->path);
             if (val.valid) {
                 report.checkpoint_valid = true;
                 report.selected_checkpoint = it->path;
                 break;
             }
+            report.differences.push_back("Checkpoint format invalid: " + it->path);
         } else if (obj_store.verify(it->hash).ok()) {
             report.checkpoint_valid = true;
             report.selected_checkpoint = it->path;

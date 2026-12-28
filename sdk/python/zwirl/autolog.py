@@ -165,7 +165,13 @@ def hook_lightning_module(pl_module: Any) -> bool:
                     class _ZwirlLightningCb(BaseCb):  # type: ignore[misc,valid-type]
                         def on_train_batch_end(self, trainer: Any, pl_mod: Any, outputs: Any, batch: Any, batch_idx: int) -> None:
                             metrics = getattr(trainer, "callback_metrics", {})
-                            numeric = {k: float(v) for k, v in metrics.items() if isinstance(v, (int, float))}
+                            numeric: Dict[str, float] = {}
+                            for k, v in metrics.items():
+                                try:
+                                    val = v.item() if hasattr(v, "item") else v
+                                    numeric[str(k)] = float(val)
+                                except Exception:
+                                    continue
                             if numeric:
                                 log(numeric, step=int(getattr(trainer, "global_step", batch_idx)))
 
@@ -295,6 +301,20 @@ def hook_sklearn_module(base_module: Any) -> bool:
             return wrapped
 
         _wrap_cls(BaseEstimator)
+        if not getattr(BaseEstimator, "_zwirl_subclass_hooked", False):
+            orig_init_sub = getattr(BaseEstimator, "__init_subclass__", None)
+
+            @classmethod
+            def _zwirl_init_subclass(cls: Any, **kwargs: Any) -> None:
+                if orig_init_sub is not None:
+                    try:
+                        orig_init_sub(**kwargs)
+                    except TypeError:
+                        pass
+                _wrap_cls(cls)
+
+            BaseEstimator.__init_subclass__ = _zwirl_init_subclass
+            BaseEstimator._zwirl_subclass_hooked = True
         return True
     except Exception as exc:
         _HOOK_ERRORS.append(f"sklearn: {exc}")

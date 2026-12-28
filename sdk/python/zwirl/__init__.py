@@ -28,6 +28,8 @@ _PREV_SIGTERM: Any = None
 _DROPPED_METRICS = 0
 _ACTIVE_RUN_ID: Optional[str] = None
 _ACTIVE_ZWIRL_DIR: Optional[Path] = None
+_RUN_STEPS: Dict[str, int] = {}
+_SAVE_STEPS: Dict[str, int] = {}
 _SEG_HANDLES: Dict[Path, Any] = {}
 _CREATED_DIRS: set[Path] = set()
 _KEEP_HANDLES_OPEN = False
@@ -41,6 +43,8 @@ def _crc32(data: bytes) -> int:
 def _validate_safe_name(name: str, label: str = "name") -> str:
     if not name or not isinstance(name, str):
         raise ValueError(f"Invalid {label}: empty")
+    if len(name) > 128:
+        raise ValueError(f"Invalid {label}: length {len(name)} exceeds 128 characters")
     if name in (".", "..") or "/" in name or "\\" in name or ".." in name or "\x00" in name:
         raise ValueError(f"Unsafe {label}: {name!r}")
     return name
@@ -54,7 +58,11 @@ def _encode_series_filename(name: str) -> str:
         else:
             for b in ch.encode("utf-8"):
                 out.append(f"%{b:02X}")
-    return "".join(out) or "series"
+    encoded = "".join(out) or "series"
+    if len(encoded) > 160:
+        digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+        encoded = f"{encoded[:120]}_{digest}"
+    return encoded
 
 
 def _default_zwirl_dir(root: Optional[Path] = None) -> Path:
@@ -147,30 +155,38 @@ def _send_ipc(endpoint: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]
 
 
 def _write_metric_segment(zwirl_dir: Path, run_id: str, name: str, step: int, value: float) -> None:
+    ts_ms = int(time.time() * 1000)
+    header = struct.pack("<qqd", int(step), ts_ms, float(value))
+    rec = header + struct.pack("<I", _crc32(header))
+    if _KEEP_HANDLES_OPEN:
+        fast_key = (zwirl_dir, run_id, name)
+        with _LOCK:
+            fh = _SEG_HANDLES.get(fast_key)  # type: ignore[arg-type]
+            if fh is not None and not fh.closed:
+                fh.write(rec)
+                return
     _validate_safe_name(run_id, "run_id")
     safe_name = _encode_series_filename(name)
     seg_dir = zwirl_dir / "metrics" / run_id
     seg_path = seg_dir / f"{safe_name}.seg"
-    ts_ms = int(time.time() * 1000)
-    header = struct.pack("<qqd", int(step), ts_ms, float(value))
-    rec = header + struct.pack("<I", _crc32(header))
     with _LOCK:
         if seg_dir not in _CREATED_DIRS:
             seg_dir.mkdir(parents=True, exist_ok=True)
             _CREATED_DIRS.add(seg_dir)
         if _KEEP_HANDLES_OPEN:
-            fh = _SEG_HANDLES.get(seg_path)
+            fast_key = (zwirl_dir, run_id, name)
+            fh = _SEG_HANDLES.get(fast_key)  # type: ignore[arg-type]
             if fh is None or fh.closed:
                 if len(_SEG_HANDLES) >= 64:
-                    old_path, old_fh = next(iter(_SEG_HANDLES.items()))
+                    old_key, old_fh = next(iter(_SEG_HANDLES.items()))
                     try:
                         old_fh.flush()
                         old_fh.close()
                     except Exception:
                         pass
-                    del _SEG_HANDLES[old_path]
+                    del _SEG_HANDLES[old_key]
                 fh = open(seg_path, "ab", buffering=0)
-                _SEG_HANDLES[seg_path] = fh
+                _SEG_HANDLES[fast_key] = fh  # type: ignore[index]
             fh.write(rec)
             return
     try:
@@ -260,20 +276,36 @@ def init(
     return zdir
 
 
-def log(metrics: Dict[str, float], step: int = 0, run_id: Optional[str] = None) -> None:
+def log(metrics: Dict[str, float], step: Optional[int] = None, run_id: Optional[str] = None) -> None:
     """Non-blocking metric logging; invalid individual metrics are skipped without dropping others."""
+    global _DROPPED_METRICS
     zdir = _ACTIVE_ZWIRL_DIR or _default_zwirl_dir()
     rid = run_id or _ACTIVE_RUN_ID or os.environ.get("ZWIRL_RUN_ID") or "run-default"
     _validate_safe_name(rid, "run_id")
+
+    if step is None:
+        with _LOCK:
+            actual_step = _RUN_STEPS.get(rid, 0)
+            _RUN_STEPS[rid] = actual_step + 1
+    else:
+        actual_step = int(step)
+        if actual_step < 0 or actual_step > (1 << 63) - 1:
+            _DROPPED_METRICS += len(metrics)
+            raise ValueError(f"Step out of signed 64-bit non-negative range: {actual_step}")
+        with _LOCK:
+            if actual_step >= _RUN_STEPS.get(rid, 0):
+                _RUN_STEPS[rid] = actual_step + 1
+
     for k, v in metrics.items():
         try:
             fval = float(v)
         except (TypeError, ValueError):
+            _DROPPED_METRICS += 1
             continue
         try:
-            _write_metric_segment(zdir, rid, str(k), int(step), fval)
+            _write_metric_segment(zdir, rid, str(k), actual_step, fval)
         except Exception:
-            pass
+            _DROPPED_METRICS += 1
 
 
 def dropped_metrics_count() -> int:
@@ -382,26 +414,64 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
         raise
 
 
+def _json_sanitize(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {str(k): _json_sanitize(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_sanitize(v) for v in obj]
+    if hasattr(obj, "tolist"):
+        return obj.tolist()
+    if hasattr(obj, "item"):
+        return obj.item()
+    return obj
+
+
+def _prune_checkpoints(ckpt_dir: Path, keep_last: Optional[int]) -> None:
+    if keep_last is None or keep_last <= 0:
+        return
+    files = sorted(
+        list(ckpt_dir.glob("step-*.pt")) + list(ckpt_dir.glob("step-*.zwirlstate")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for old in files[keep_last:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
 def save_state(
-    step_or_state: Any = 0,
+    step_or_state: Any = None,
     model: Any = None,
     optimizer: Any = None,
     scheduler: Any = None,
     extra: Optional[Dict[str, Any]] = None,
     path: Optional[str] = None,
     step: Optional[int] = None,
+    keep_last: Optional[int] = None,
 ) -> Path:
     """Atomically writes training state (temp -> flush -> rename) and registers checkpoint in ml.db."""
-    if isinstance(step_or_state, dict):
-        actual_step = int(step if step is not None else 0)
-        state_dict_payload: Optional[Dict[str, Any]] = step_or_state
-    else:
-        actual_step = int(step if step is not None else step_or_state)
-        state_dict_payload = None
-
     zdir = _ACTIVE_ZWIRL_DIR or _default_zwirl_dir()
     rid = _ACTIVE_RUN_ID or os.environ.get("ZWIRL_RUN_ID") or "run-default"
     _validate_safe_name(rid, "run_id")
+
+    if isinstance(step_or_state, dict):
+        state_dict_payload: Optional[Dict[str, Any]] = step_or_state
+        raw_step = step
+    else:
+        state_dict_payload = None
+        raw_step = step if step is not None else step_or_state
+
+    if raw_step is None:
+        with _LOCK:
+            actual_step = _SAVE_STEPS.get(rid, 0)
+            _SAVE_STEPS[rid] = actual_step + 1
+    else:
+        actual_step = int(raw_step)
+        with _LOCK:
+            if actual_step >= _SAVE_STEPS.get(rid, 0):
+                _SAVE_STEPS[rid] = actual_step + 1
     _ensure_run_row(zdir, rid)
     ckpt_dir = zdir / "checkpoints" / rid
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -454,9 +524,10 @@ def save_state(
         _register_checkpoint_db(zdir, rid, actual_step, pt_dest, fmt="pytorch_zip")
         latest_bytes = json.dumps({"step": actual_step, "path": str(pt_dest), "format": "pt"}).encode("utf-8")
         _atomic_write_bytes(ckpt_dir / "latest.json", latest_bytes)
+        _prune_checkpoints(ckpt_dir, keep_last)
         return pt_dest
 
-    payload = {
+    payload = _json_sanitize({
         "schema": 1,
         "run_id": rid,
         "step": actual_step,
@@ -466,11 +537,12 @@ def save_state(
         "scheduler": scheduler,
         "rng": rng_state,
         "extra": extra or {},
-    }
+    })
     _atomic_write_bytes(dest, json.dumps(payload).encode("utf-8"))
     _register_checkpoint_db(zdir, rid, actual_step, dest, fmt="generic")
     latest_bytes = json.dumps({"step": actual_step, "path": str(dest), "format": "json"}).encode("utf-8")
     _atomic_write_bytes(ckpt_dir / "latest.json", latest_bytes)
+    _prune_checkpoints(ckpt_dir, keep_last)
     return dest
 
 
@@ -755,7 +827,7 @@ def log_artifact(
     src = Path(path)
     if not src.exists():
         raise FileNotFoundError(f"Artifact path not found: {src}")
-    if kind == "checkpoint" and src.is_file():
+    if (kind == "checkpoint" or src.suffix.lower() in (".pt", ".pth", ".safetensors")) and src.is_file():
         _validate_checkpoint_file(src)
     zdir = Path(zwirl_dir) if zwirl_dir else (_ACTIVE_ZWIRL_DIR or _default_zwirl_dir())
     rid = run_id or _ACTIVE_RUN_ID or "run-default"
@@ -782,26 +854,84 @@ def log_artifact(
 
     conn = _open_ml_db(zdir)
     try:
-        row = conn.execute(
-            "SELECT version, content_hash FROM ml_artifacts WHERE name=? ORDER BY version DESC LIMIT 1",
-            (art_name,),
-        ).fetchone()
-        if row and row[1] == content_hash:
-            return {"name": art_name, "version": int(row[0]), "content_hash": content_hash, "deduplicated": True}
-        next_ver = int(row[0]) + 1 if row else 1
-        conn.execute(
-            "INSERT INTO ml_artifacts (name, version, kind, content_hash, run_id, total_bytes, created_at_ms, metadata_json, manifest_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (art_name, next_ver, kind, content_hash, rid, total_bytes, now_ms, json.dumps(metadata or {}), manifest_str),
-        )
-        conn.execute(
-            "INSERT INTO ml_lineage (run_id, artifact_name, version, direction, recorded_at_ms) VALUES (?, ?, ?, 'output', ?)",
-            (rid, art_name, next_ver, now_ms),
-        )
-        conn.commit()
-        return {"name": art_name, "version": next_ver, "content_hash": content_hash, "deduplicated": False}
+        for attempt in range(25):
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT version, content_hash FROM ml_artifacts WHERE name=? ORDER BY version DESC LIMIT 1",
+                    (art_name,),
+                ).fetchone()
+                if row and row[1] == content_hash:
+                    conn.commit()
+                    return {"name": art_name, "version": int(row[0]), "content_hash": content_hash, "deduplicated": True}
+                next_ver = int(row[0]) + 1 if row else 1
+                conn.execute(
+                    "INSERT INTO ml_artifacts (name, version, kind, content_hash, run_id, total_bytes, created_at_ms, metadata_json, manifest_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (art_name, next_ver, kind, content_hash, rid, total_bytes, now_ms, json.dumps(metadata or {}), manifest_str),
+                )
+                conn.execute(
+                    "INSERT INTO ml_lineage (run_id, artifact_name, version, direction, recorded_at_ms) VALUES (?, ?, ?, 'output', ?)",
+                    (rid, art_name, next_ver, now_ms),
+                )
+                conn.commit()
+                return {"name": art_name, "version": next_ver, "content_hash": content_hash, "deduplicated": False}
+            except sqlite3.OperationalError as exc:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < 24:
+                    time.sleep(0.01 * (attempt + 1))
+                    continue
+                raise
+        raise RuntimeError("Failed to log artifact after lock contention retries")
     finally:
         conn.close()
+
+
+def log_dataset(
+    path: Any,
+    name: Optional[str] = None,
+    split: Optional[str] = None,
+    zwirl_dir: Optional[Path] = None,
+    run_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fingerprints a dataset file or directory, logs it as a dataset artifact, and records `data_hash` on the run."""
+    res = log_artifact(
+        path,
+        name=name or Path(path).name,
+        kind="dataset",
+        metadata={"split": split} if split else None,
+        zwirl_dir=zwirl_dir,
+        run_id=run_id,
+    )
+    zdir = Path(zwirl_dir) if zwirl_dir else (_ACTIVE_ZWIRL_DIR or _default_zwirl_dir())
+    rid = run_id or _ACTIVE_RUN_ID or os.environ.get("ZWIRL_RUN_ID") or "run-default"
+    _ensure_run_row(zdir, rid)
+    conn = _open_ml_db(zdir)
+    try:
+        row = conn.execute("SELECT params_json FROM ml_runs WHERE run_id = ?", (rid,)).fetchone()
+        params: Dict[str, Any] = {}
+        if row and row[0]:
+            try:
+                parsed = json.loads(row[0])
+                if isinstance(parsed, dict):
+                    params = parsed
+            except Exception:
+                pass
+        params["data_hash"] = res["content_hash"]
+        params["dataset_name"] = res["name"]
+        params["dataset_version"] = res["version"]
+        conn.execute(
+            "UPDATE ml_runs SET params_json = ? WHERE run_id = ?",
+            (json.dumps(params), rid),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return res
 
 
 def use_artifact(

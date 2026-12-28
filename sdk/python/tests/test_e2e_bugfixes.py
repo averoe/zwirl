@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -24,8 +25,23 @@ from zwirl import autolog, distributed, notebook, optuna_cb  # noqa: E402
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-ZWIRL_EXE = REPO_ROOT / "build" / "mingw" / "src" / "cli" / "zwirl.exe"
-ZWIRL_HUB_EXE = REPO_ROOT / "build" / "mingw" / "src" / "hub" / "zwirl-hub.exe"
+
+
+def _find_native_exe(name: str) -> Path:
+    env_key = "ZWIRL_BIN" if name == "zwirl" else "ZWIRL_HUB_BIN"
+    if os.environ.get(env_key):
+        return Path(os.environ[env_key])
+    exe = f"{name}.exe" if os.name == "nt" else name
+    sub = "cli" if name == "zwirl" else "hub"
+    for preset in ("mingw", "release", "debug", "debug-asan", "win-msvc"):
+        cand = REPO_ROOT / "build" / preset / "src" / sub / exe
+        if cand.is_file():
+            return cand
+    return REPO_ROOT / "build" / "mingw" / "src" / sub / exe
+
+
+ZWIRL_EXE = _find_native_exe("zwirl")
+ZWIRL_HUB_EXE = _find_native_exe("zwirl-hub")
 
 
 def _free_port() -> int:
@@ -321,7 +337,9 @@ class NativeCliE2ETests(unittest.TestCase):
         self.assertEqual(rec_res.returncode, 0, rec_res.stdout + rec_res.stderr)
         report = json.loads(rec_res.stdout)
         self.assertTrue(report["code_restored"])
-        self.assertEqual(report["rating"], "Exact setup")
+        self.assertFalse(report["env_matched"])
+        self.assertFalse(report["data_matched"])
+        self.assertEqual(report["rating"], "Degraded")
         restored_script = Path(report["workspace_dir"]) / "train.py"
         self.assertTrue(restored_script.is_file())
         self.assertEqual(restored_script.read_bytes(), orig_bytes)
@@ -434,6 +452,238 @@ class NativeCliE2ETests(unittest.TestCase):
                 hub_proc.stdout.close()
             if hub_proc.stderr:
                 hub_proc.stderr.close()
+
+
+class Report021BugfixTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self._old_cwd = os.getcwd()
+        os.chdir(self.root)
+        zwirl.init(self.root)
+
+    def tearDown(self) -> None:
+        zwirl._close_seg_handles()
+        os.chdir(self._old_cwd)
+        self._tmp.cleanup()
+
+    def test_m2_concurrent_log_artifact_threads(self) -> None:
+        art = self.root / "shared.bin"
+        art.write_bytes(b"payload-021")
+
+        def _worker(idx: int) -> int:
+            p = self.root / f"f_{idx}.bin"
+            p.write_bytes(f"data-{idx}".encode("utf-8"))
+            res = zwirl.log_artifact(p, name="concurrent-art", zwirl_dir=self.root / ".zwirl", run_id=f"r-{idx}")
+            return int(res["version"])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            vers = list(pool.map(_worker, range(12)))
+        self.assertEqual(sorted(vers), list(range(1, 13)))
+
+    def test_m3_m4_e4_e5_e12_metrics_and_limits(self) -> None:
+        zwirl.init(self.root, run_id="run-m34")
+        long_name = "m_" + ("x" * 300)
+        zwirl.log({long_name: 1.5})
+        zwirl.log({long_name: 2.5})
+        segs = list((self.root / ".zwirl" / "metrics" / "run-m34").glob("*.seg"))
+        self.assertEqual(len(segs), 1)
+        pts = _read_seg(segs[0])
+        self.assertEqual([p[0] for p in pts], [0, 1])
+
+        with self.assertRaises(ValueError):
+            zwirl.log({"loss": 1.0}, step=-1)
+        with self.assertRaises(ValueError):
+            zwirl.log({"loss": 1.0}, step=1 << 70)
+        with self.assertRaises(ValueError):
+            zwirl.init(self.root, run_id="r" * 300)
+
+    def test_m6_sklearn_imported_after_hook_and_m9_keep_last(self) -> None:
+        zwirl.init(self.root, run_id="run-m9")
+        for i in range(5):
+            zwirl.save_state(step=i, model={"i": i}, keep_last=2)
+        ckpts = list((self.root / ".zwirl" / "checkpoints" / "run-m9").glob("step-*.zwirlstate"))
+        self.assertEqual(len(ckpts), 2)
+
+        # RP3: log_dataset records data_hash on ml_runs
+        ds = self.root / "train.csv"
+        ds.write_text("x,y\n1,2\n", encoding="utf-8")
+        dres = zwirl.log_dataset(ds, name="ds1", split="train", run_id="run-m9")
+        conn = sqlite3.connect(str(self.root / ".zwirl" / "ml.db"))
+        try:
+            pj = conn.execute("SELECT params_json FROM ml_runs WHERE run_id='run-m9'").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(json.loads(pj).get("data_hash"), dres["content_hash"])
+
+
+@unittest.skipUnless(ZWIRL_EXE.is_file(), "Native zwirl binary not built")
+class Native021E2ETests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _cli(self, *args: str, cwd: Path | None = None, check: bool = False) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(ZWIRL_EXE), *args],
+            cwd=str(cwd or self.root),
+            capture_output=True,
+            text=True,
+            check=check,
+        )
+
+    def test_m1_slash_metric_repair_and_r3_subfolder_and_r4(self) -> None:
+        self._cli("init", "--owner", "alice", check=True)
+        # R3: subfolder invocation
+        sub = self.root / "sub" / "nested"
+        sub.mkdir(parents=True)
+        st = self._cli("status", cwd=sub)
+        self.assertEqual(st.returncode, 0, st.stderr)
+
+        # M1: damage val/acc segment and verify health --fix actually truncates it
+        zwirl.init(str(self.root), run_id="run-m1")
+        zwirl.log({"val/acc": 0.9}, step=1)
+        zwirl._close_seg_handles()
+        seg = self.root / ".zwirl" / "metrics" / "run-m1" / "val%2Facc.seg"
+        orig_sz = seg.stat().st_size
+        self.assertEqual(orig_sz, 28)
+        seg.write_bytes(seg.read_bytes() + b"JUNK")
+        h_bad = self._cli("health")
+        self.assertNotEqual(h_bad.returncode, 0)
+        h_fix = self._cli("health", "--fix")
+        self.assertEqual(h_fix.returncode, 0, h_fix.stdout + h_fix.stderr)
+        self.assertEqual(seg.stat().st_size, 28)
+
+        # R4: invalid @step rejected
+        self.assertNotEqual(self._cli("reconstruct", "run-m1@-5").returncode, 0)
+        self.assertNotEqual(self._cli("reconstruct", "run-m1@99999").returncode, 0)
+
+    def test_s1_s2_save_twice_share_and_fetch(self) -> None:
+        p1 = self.root / "proj1"
+        p2 = self.root / "proj2"
+        hub = self.root / "hub"
+        p1.mkdir()
+        p2.mkdir()
+        self._cli("init", "--owner", "alice", cwd=p1, check=True)
+        (p1 / "a.txt").write_text("v1\n", encoding="utf-8")
+        self._cli("save", "first", cwd=p1, check=True)
+        (p1 / "a.txt").write_text("v2\n", encoding="utf-8")
+        self._cli("save", "second", cwd=p1, check=True)
+        sh = self._cli("share", "--hub", str(hub), cwd=p1)
+        self.assertEqual(sh.returncode, 0, sh.stdout + sh.stderr)
+
+        self._cli("init", "--owner", "bob", cwd=p2, check=True)
+        # Read proj1's workspace UUID to fetch
+        ws_id = ""
+        for line in (p1 / ".zwirl" / "config.toml").read_text(encoding="utf-8").splitlines():
+            if "active_workspace_id" in line:
+                ws_id = line.split("=")[1].strip().strip("'\"")
+        ft = self._cli("fetch", "--hub", str(hub), "--workspace", ws_id, cwd=p2)
+        self.assertEqual(ft.returncode, 0, ft.stdout + ft.stderr)
+
+    def test_q1_q3_q6_job_queue_and_e1_atomic_load(self) -> None:
+        self._cli("init", "--owner", "alice", check=True)
+        # Q1 + Q3 + Q6: submit failing command and run concurrently with 2 runners
+        sub = self._cli(
+            "submit", "--name", "my run", "--",
+            sys.executable, "-c", "import sys; sys.exit(4)"
+        )
+        self.assertEqual(sub.returncode, 0, sub.stderr)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            rcs = list(pool.map(lambda _: self._cli("queue", "--run-next").returncode, range(2)))
+        self.assertIn(4, rcs)
+        self.assertIn(0, rcs)  # Second runner saw no eligible job
+
+        # E1: file -> directory conflict during load leaves other files untouched
+        f1 = self.root / "keep.txt"
+        f2 = self.root / "conflict"
+        f1.write_text("original\n", encoding="utf-8")
+        f2.write_text("file-content\n", encoding="utf-8")
+        sv = self._cli("save", "before-dir", check=True)
+        snap = sv.stdout.strip().split()[-1]
+        f1.write_text("modified\n", encoding="utf-8")
+        f2.unlink()
+        f2.mkdir()
+        (f2 / "inner.txt").write_text("inside\n", encoding="utf-8")
+        ld = self._cli("load", snap)
+        self.assertNotEqual(ld.returncode, 0)
+        self.assertEqual(f1.read_text(encoding="utf-8"), "modified\n")
+
+    @unittest.skipUnless(ZWIRL_HUB_EXE.is_file(), "Native zwirl-hub binary not built")
+    def test_d1_malformed_content_length_does_not_crash_hub(self) -> None:
+        port = _free_port()
+        hub_proc = subprocess.Popen(
+            [str(ZWIRL_HUB_EXE), "--host", "127.0.0.1", "--port", str(port), "--data-dir", str(self.root / "hubd")],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            time.sleep(0.4)
+            for bad_hdr in (
+                b"POST /v1/events HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n",
+                b"POST /v1/events HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999999999999999\r\n\r\n",
+            ):
+                with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+                    s.sendall(bad_hdr)
+                    resp = s.recv(1024)
+                    self.assertIn(b"400", resp)
+            # Hub is still alive
+            self.assertIsNone(hub_proc.poll())
+        finally:
+            hub_proc.terminate()
+            hub_proc.wait(timeout=5)
+            if hub_proc.stdout:
+                hub_proc.stdout.close()
+            if hub_proc.stderr:
+                hub_proc.stderr.close()
+
+    def test_d2_webhook_delivery_and_g4_multiline_csv(self) -> None:
+        import http.server
+
+        received: List[bytes] = []
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                received.append(self.rfile.read(n))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            self._cli("init", "--owner", "alice", check=True)
+            port = srv.server_address[1]
+            self._cli(
+                "alert-add", "--name", "wh", "--condition", "status == failed",
+                "--sink", "webhook", "--target", f"http://127.0.0.1:{port}/hook", check=True
+            )
+            fail_run = self._cli("run", "--", sys.executable, "-c", "import sys; sys.exit(2)")
+            self.assertEqual(fail_run.returncode, 2)
+            conn = sqlite3.connect(str(self.root / ".zwirl" / "ml.db"))
+            try:
+                rid = conn.execute("SELECT run_id FROM ml_runs LIMIT 1").fetchone()[0]
+            finally:
+                conn.close()
+            self._cli("diagnose", rid, check=True)
+            self.assertGreaterEqual(len(received), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # G4: multi-line quoted CSV import
+        csv_p = self.root / "notes.csv"
+        csv_p.write_text(f'run_id,notes\n{rid},"line1\nline2, with comma"\n', encoding="utf-8")
+        imp = self._cli("table-import", str(csv_p))
+        self.assertEqual(imp.returncode, 0, imp.stdout + imp.stderr)
 
 
 if __name__ == "__main__":

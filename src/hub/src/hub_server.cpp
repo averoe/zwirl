@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
+#include <optional>
 #include <sstream>
 #include <thread>
 
@@ -43,6 +45,16 @@ void close_socket(SocketHandle s) noexcept {
 #else
     ::close(s);
 #endif
+}
+
+std::optional<std::uint64_t> parse_u64_strict(std::string_view sv) noexcept {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r')) sv.remove_suffix(1);
+    if (sv.empty()) return std::nullopt;
+    std::uint64_t val = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size()) return std::nullopt;
+    return val;
 }
 
 std::string to_lower(std::string s) {
@@ -281,7 +293,11 @@ struct HubServer::Impl {
                 const auto k = kv.substr(0, eq);
                 const auto v = kv.substr(eq + 1);
                 if (k == "project_id") pid_str = v;
-                else if (k == "after_seq") after = std::stoull(v);
+                else if (k == "after_seq") {
+                    auto parsed = parse_u64_strict(v);
+                    if (!parsed) return json_err(400, "invalid after_seq");
+                    after = *parsed;
+                }
             }
             auto pid = core::UuidV7::parse(pid_str);
             if (!pid) return json_err(400, "invalid project_id");
@@ -417,9 +433,23 @@ struct HubServer::Impl {
                     if (cl_pos != std::string::npos) {
                         const auto val_start = cl_pos + 15;
                         const auto line_end = hdrs_lower.find("\r\n", val_start);
-                        content_length = static_cast<std::size_t>(
-                            std::stoull(hdrs_lower.substr(val_start, line_end - val_start)));
-                        if (content_length > config.max_body_bytes) {
+                        const std::string_view cl_sv =
+                            std::string_view(hdrs_lower).substr(
+                                val_start,
+                                line_end == std::string::npos ? std::string_view::npos
+                                                              : (line_end - val_start));
+                        const auto parsed_cl = parse_u64_strict(cl_sv);
+                        if (!parsed_cl) {
+                            const std::string resp = json_err(400, "invalid content-length");
+#ifdef _WIN32
+                            ::send(client, resp.data(), static_cast<int>(resp.size()), 0);
+#else
+                            (void)::send(client, resp.data(), resp.size(), 0);
+#endif
+                            close_socket(client);
+                            return;
+                        }
+                        if (*parsed_cl > config.max_body_bytes) {
                             const std::string resp = json_err(413, "payload too large");
 #ifdef _WIN32
                             ::send(client, resp.data(), static_cast<int>(resp.size()), 0);
@@ -429,6 +459,7 @@ struct HubServer::Impl {
                             close_socket(client);
                             return;
                         }
+                        content_length = static_cast<std::size_t>(*parsed_cl);
                     }
                 }
             }
@@ -512,7 +543,13 @@ struct HubServer::Impl {
                 if (!running.load(std::memory_order_acquire)) break;
                 continue;
             }
-            handle_client(client);
+            std::thread([this, client] {
+                try {
+                    handle_client(client);
+                } catch (...) {
+                    close_socket(client);
+                }
+            }).detach();
         }
     }
 };

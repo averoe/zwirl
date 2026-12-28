@@ -1,11 +1,15 @@
 #include "zwirl/ml/health_bundle.hpp"
 
+#include <atomic>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
+#include <thread>
 
 #include "zwirl/capture/secret_scan.hpp"
 #include "zwirl/ml/alerts.hpp"
+#include "zwirl/ml/artifacts.hpp"
+#include "zwirl/ml/registry.hpp"
 
 namespace zwirl::ml {
 
@@ -26,6 +30,16 @@ core::Result<DeepHealthReport> HealthChecker::run_deep_check(
     out.removed_tmp_files = base_res.value().removed_tmp_files;
 
     const auto zwirl_dir = project_root / ".zwirl";
+
+    // E14: Detect interrupted workspace restore journal.
+    {
+        std::error_code jec;
+        if (std::filesystem::exists(zwirl_dir / "restore_journal.json", jec)) {
+            out.healthy = false;
+            out.warnings.push_back(
+                "Interrupted restore detected (restore_journal.json); re-run `zwirl load` or `zwirl reconstruct`");
+        }
+    }
 
     // 1. Storage writability & leftover *.tmp cleanup
     {
@@ -55,27 +69,58 @@ core::Result<DeepHealthReport> HealthChecker::run_deep_check(
         }
     }
 
-    // 2. Object store integrity verification (sample up to 25 or all with full_verify)
+    // 2. Object store integrity verification (sample up to 25 or all in parallel with full_verify)
     {
         std::error_code ec;
         const auto obj_dir = zwirl_dir / "objects";
         std::size_t limit = full_verify ? std::size_t(-1) : 25;
+        std::vector<core::Blake3Hash> hashes;
         for (const auto& entry :
              std::filesystem::recursive_directory_iterator(obj_dir, ec)) {
             if (!entry.is_regular_file()) continue;
-            if (out.verified_objects >= limit) break;
+            if (hashes.size() >= limit) break;
             std::string shard = entry.path().parent_path().filename().string();
             std::string rest = entry.path().filename().string();
             if (shard.size() == 2 && rest.size() == 62) {
                 auto h = core::Blake3Hash::parse(shard + rest);
-                if (h.ok()) {
-                    auto v = agent.objects().verify(h.value());
-                    if (!v.ok()) {
-                        out.corrupt_objects += 1;
-                        out.healthy = false;
-                        out.warnings.push_back("Corrupt object: " + h.value().prefixed());
+                if (h.ok()) hashes.push_back(h.value());
+            }
+        }
+        const unsigned n_threads = full_verify
+                                       ? std::max(1u, std::min(8u, std::thread::hardware_concurrency()))
+                                       : 1u;
+        if (n_threads <= 1 || hashes.size() < 16) {
+            for (const auto& h : hashes) {
+                if (!agent.objects().verify(h).ok()) {
+                    out.corrupt_objects += 1;
+                    out.healthy = false;
+                    out.warnings.push_back("Corrupt object: " + h.prefixed());
+                }
+                out.verified_objects += 1;
+            }
+        } else {
+            std::atomic<std::size_t> next_idx{0};
+            std::vector<std::vector<std::string>> thread_warns(n_threads);
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads);
+            for (unsigned t = 0; t < n_threads; ++t) {
+                workers.emplace_back([&, t] {
+                    while (true) {
+                        const std::size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= hashes.size()) break;
+                        if (!agent.objects().verify(hashes[idx]).ok()) {
+                            thread_warns[t].push_back(hashes[idx].prefixed());
+                        }
                     }
-                    out.verified_objects += 1;
+                });
+            }
+            for (auto& w : workers) w.join();
+            out.verified_objects = hashes.size();
+            for (const auto& tw : thread_warns) {
+                for (const auto& bad : tw) {
+                    out.corrupt_objects += 1;
+                    out.healthy = false;
+                    out.warnings.push_back("Corrupt object: " + bad);
                 }
             }
         }
@@ -116,6 +161,44 @@ core::Result<DeepHealthReport> HealthChecker::run_deep_check(
             }
         }
         out.checks.push_back("secret_scan: completed");
+    }
+
+    // 5. Full verification: registry audit hash-chain (D6) and artifact/model blobs (D5)
+    if (full_verify) {
+        ModelRegistry reg;
+        if (reg.open(zwirl_dir).ok()) {
+            auto audit_ok = reg.verify_audit_chain();
+            if (!audit_ok.ok() || !audit_ok.value()) {
+                out.healthy = false;
+                out.warnings.push_back("Registry audit chain verification failed");
+            } else {
+                out.checks.push_back("audit_chain: ok");
+            }
+        }
+        ArtifactStore arts;
+        if (arts.open(zwirl_dir).ok()) {
+            auto list_res = arts.list_artifacts();
+            if (list_res.ok()) {
+                std::size_t verified_arts = 0;
+                for (const auto& art : list_res.value()) {
+                    const std::string ref = art.name + ":v" + std::to_string(art.version);
+                    auto full_art = arts.get_artifact(ref);
+                    if (!full_art.ok()) continue;
+                    for (const auto& f : full_art.value().files) {
+                        const auto blob = zwirl_dir / "artifacts" / "blobs" / f.sha256;
+                        std::error_code ec;
+                        if (!std::filesystem::exists(blob, ec) ||
+                            std::filesystem::file_size(blob, ec) != f.size_bytes) {
+                            out.healthy = false;
+                            out.warnings.push_back("Missing or corrupt artifact blob for " + ref +
+                                                   ": " + f.rel_path);
+                        }
+                    }
+                    ++verified_arts;
+                }
+                out.checks.push_back("artifacts_verified: " + std::to_string(verified_arts));
+            }
+        }
     }
 
     return out;

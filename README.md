@@ -122,12 +122,13 @@ with zwirl.session():
     for step in range(1, 101):
         zwirl.log({"loss": 1.0 / step, "val_acc": 0.5 + 0.004 * step}, step=step)
 
-# Atomic crash safe state save and resume
-zwirl.save_state(step=100, model={"epoch": 10}, extra={"lr": 1e-3})
+# Atomic crash safe state save and resume (with optional checkpoint pruning)
+zwirl.save_state(step=100, model={"epoch": 10}, extra={"lr": 1e-3}, keep_last=3)
 state = zwirl.resume()
 
-# Content deduplicated artifacts and shared media tables
-zwirl.log_artifact("checkpoints/model.safetensors", name="resnet-weights", kind="model")
+# Dataset fingerprinting and content deduplicated artifacts
+zwirl.log_dataset("data/train.csv", name="train_split", split="train")
+zwirl.log_artifact("checkpoints/model.safetensors", name="resnet_weights", kind="model")
 img = zwirl.Image("samples/pred_0.png")
 tbl = zwirl.Table(["sample_id", "prediction", "image"])
 tbl.add("id-0", "cat", img)
@@ -166,16 +167,17 @@ See [Python SDK Reference](Documentation.md#python-sdk-reference) and [Notebook 
 | Live Dashboard | `zwirl top [--once] [--ascii]` | Open terminal dashboard with sparklines, GPU, queue, alerts |
 | Background Agent | `zwirl watch [--tui] [--sample-ms 2000]` | Watch files, serve IPC, and sample hardware telemetry |
 | Run & Inspect | `zwirl run --exp baseline -- python train.py` | Execute command with preflight snapshot and final seal |
-| Compare | `zwirl compare <run_a> <run_b>` | Compare shared metric series and deltas |
+| Compare | `zwirl compare <run_a> <run_b> [--json]` | Compare shared metric series and deltas |
 | Reconstruct | `zwirl reconstruct <run_id>@500 --resume` | Rebuild state at step and write reproducibility report |
-| Table & Reports | `zwirl report --format html -o report.html` | Export HTML, CSV, Markdown, or LaTeX experiment report |
-| Job Queue | `zwirl submit "python train.py" --gpus 1 --priority 10` | Submit job to local GPU/CPU/RAM queue (`zwirl queue --run-next`) |
+| Table & Reports | `zwirl report --format html --group-by seed -o report.html` | Export HTML, CSV, Markdown, or LaTeX experiment report with seed stats |
+| Job Queue | `zwirl submit --gpus 1 --priority 10 -- python train.py` | Submit job to local GPU/CPU/RAM queue (`zwirl queue --run-next`) |
 | Diagnostics | `zwirl diagnose <run_id>` | Detect NaN/Inf, divergence, plateaus, and trigger alerts |
-| Model Registry | `zwirl model-register clf --run <id> --artifact clf:v1` | Register immutable model version (`model-promote`, `model-approve`) |
+| Model Registry | `zwirl model-register clf --run <id> --artifact clf:v1` | Register immutable model version (`model-promote`, `model-approve`, `audit-verify`) |
 | CI Gate | `zwirl gate --metric val_acc --baseline <id> --format junit` | Fail CI if candidate regresses beyond tolerance |
-| Sweeps | `zwirl sweep-create sw1 --metric loss --direction min` | Create or resume deterministic sweep (`zwirl sweep-next sw1`) |
+| Sweeps | `zwirl sweep-create sw1 --metric loss --direction min` | Create/resume sweep (`sweep-next`, `sweep-report`, `sweep-best`) |
+| Sync & Hub | `zwirl share`, `zwirl fetch`, `zwirl pull` | Push, fetch, and merge workspace snapshots with a local or HTTP hub |
 | Importers | `zwirl import --from mlflow ./mlruns --dry-run` | Idempotently import MLflow, DVC, TensorBoard, W&B, or CSV |
-| Health & Repair | `zwirl health --fix --full --report bundle.json` | Repair torn segments, verify objects, and export redacted bundle |
+| Health & GC | `zwirl health --fix --full --report bundle.json`, `zwirl gc` | Repair torn segments, verify objects/audit chain, and collect garbage |
 
 See [CLI Reference and Expected Outcomes](Documentation.md#cli-reference-and-expected-outcomes) for all flags, exit codes, and expected outputs.
 
