@@ -700,6 +700,56 @@ core::Result<ResultsTableView> ResultsTable::build_table(
         }
     }
 
+    if (!trim(query).empty()) {
+        std::string q = trim(query);
+        std::string lower = to_lower(q);
+        std::size_t start = 0;
+        const std::vector<std::string> ops = {">=", "<=", "!=", "=", ">", "<"};
+        while (start < q.size()) {
+            std::size_t next = lower.find(" and ", start);
+            std::string part = trim((next == std::string::npos)
+                                        ? q.substr(start)
+                                        : q.substr(start, next - start));
+            if (part.empty()) {
+                return core::make_error(core::ErrorCode::InvalidArgument,
+                                        "Invalid empty predicate in --query");
+            }
+            std::string op;
+            std::size_t pos = std::string::npos;
+            for (const auto& candidate : ops) {
+                auto found = part.find(candidate);
+                if (found != std::string::npos) {
+                    op = candidate;
+                    pos = found;
+                    break;
+                }
+            }
+            if (pos == std::string::npos) {
+                return core::make_error(core::ErrorCode::InvalidArgument,
+                                        "Invalid --query syntax '" + part +
+                                            "' (expected column <op> value with =,!=,>,<,>=,<=)");
+            }
+            std::string lhs = trim(part.substr(0, pos));
+            std::string rhs = trim(part.substr(pos + op.size()));
+            if (lhs.empty() || rhs.empty()) {
+                return core::make_error(core::ErrorCode::InvalidArgument,
+                                        "Invalid --query predicate '" + part + "'");
+            }
+            if (!all_rows.empty() && discovered_cols.find(lhs) == discovered_cols.end()) {
+                std::string valid;
+                for (const auto& c : discovered_cols) {
+                    if (!valid.empty()) valid += ", ";
+                    valid += c;
+                }
+                return core::make_error(core::ErrorCode::InvalidArgument,
+                                        "Unknown --query column '" + lhs +
+                                            "' (valid columns: " + valid + ")");
+            }
+            if (next == std::string::npos) break;
+            start = next + 5;
+        }
+    }
+
     ResultsTableView view;
     for (auto& r : all_rows) {
         if (eval_query(r, query)) {

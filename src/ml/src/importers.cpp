@@ -263,37 +263,58 @@ std::vector<ImportedRunSpec> scan_dvc(const std::filesystem::path& root) {
     return out;
 }
 
-std::vector<ImportedRunSpec> scan_tensorboard(const std::filesystem::path& root) {
+core::Result<std::vector<ImportedRunSpec>> scan_tensorboard(const std::filesystem::path& root) {
     std::vector<ImportedRunSpec> out;
     std::error_code ec;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(root, ec)) {
-        if (!entry.is_regular_file()) continue;
-        std::string fname = entry.path().filename().string();
-        if (fname.find("tfevents") == std::string::npos) continue;
+    std::vector<std::filesystem::path> files;
+    if (std::filesystem::is_regular_file(root, ec)) {
+        files.push_back(root);
+    } else {
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(root, ec)) {
+            if (!entry.is_regular_file()) continue;
+            std::string fname = entry.path().filename().string();
+            if (fname.find("tfevents") != std::string::npos) {
+                files.push_back(entry.path());
+            }
+        }
+    }
 
-        std::ifstream in(entry.path(), std::ios::binary);
+    for (const auto& fpath : files) {
+        std::ifstream in(fpath, std::ios::binary);
+        if (!in.is_open()) {
+            return core::make_error(core::ErrorCode::IoError,
+                                    "Unreadable TensorBoard file: " + fpath.string());
+        }
         std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (bytes.empty()) continue;
         std::map<std::string, std::vector<MetricPoint>> m_map;
         std::size_t pos = 0;
+        bool truncated = false;
         while (pos + 12 <= bytes.size()) {
             std::uint64_t len = 0;
             std::memcpy(&len, bytes.data() + pos, 8);
             pos += 12;  // 8-byte len + 4-byte len_crc
-            if (pos + len + 4 > bytes.size()) break;
+            if (pos + len + 4 > bytes.size()) {
+                truncated = true;
+                break;
+            }
             std::string payload = bytes.substr(pos, len);
             pos += len + 4;  // payload + 4-byte data_crc
             parse_tb_event(payload, m_map);
         }
-        if (!m_map.empty()) {
-            ImportedRunSpec spec;
-            spec.source_id = "tb:" + entry.path().filename().string();
-            spec.experiment = "tensorboard";
-            spec.name = entry.path().parent_path().filename().string();
-            for (auto& [k, pts] : m_map) {
-                spec.metrics.push_back({k, std::move(pts)});
-            }
-            out.push_back(std::move(spec));
+        if (truncated || (pos < bytes.size()) || m_map.empty()) {
+            return core::make_error(core::ErrorCode::CorruptObject,
+                                    "Corrupt or unreadable TensorBoard event file: " +
+                                        fpath.string());
         }
+        ImportedRunSpec spec;
+        spec.source_id = "tb:" + fpath.filename().string();
+        spec.experiment = "tensorboard";
+        spec.name = fpath.parent_path().filename().string();
+        for (auto& [k, pts] : m_map) {
+            spec.metrics.push_back({k, std::move(pts)});
+        }
+        out.push_back(std::move(spec));
     }
     return out;
 }
@@ -500,7 +521,12 @@ core::Result<ImportReport> ImporterEngine::import_from(agent::WorkspaceAgent& ag
     switch (source) {
         case ImportSource::Mlflow: specs = scan_mlflow(source_path); break;
         case ImportSource::Dvc: specs = scan_dvc(source_path); break;
-        case ImportSource::TensorBoard: specs = scan_tensorboard(source_path); break;
+        case ImportSource::TensorBoard: {
+            auto tb = scan_tensorboard(source_path);
+            if (!tb) return tb.error();
+            specs = std::move(tb.value());
+            break;
+        }
         case ImportSource::Wandb: specs = scan_wandb(source_path); break;
         case ImportSource::Csv: specs = scan_csv(source_path); break;
     }

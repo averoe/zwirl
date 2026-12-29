@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include "zwirl/core/snapshot.hpp"
+#include "zwirl/ml/artifacts.hpp"
 #include "zwirl/store/meta_db.hpp"
 #include "zwirl/store/object_store.hpp"
 
@@ -272,24 +273,58 @@ core::Result<ReconstructReport> ReconstructEngine::resume_state(
         report.differences.push_back("Environment not checked (no recorded environment lock)");
     }
 
-    // 3. Data layer (D8: never mark matched unless a dataset fingerprint was recorded and verified).
-    if (!current_data_hash.empty()) {
+    // 3. Data layer (D8: verify recorded dataset artifact blobs if data_hash is recorded).
+    {
         auto run_j = nlohmann::json::parse(view.run.params_json, nullptr, false);
-        if (run_j.is_object() && run_j.contains("data_hash") &&
-            run_j.value("data_hash", "") == current_data_hash) {
-            report.data_matched = true;
+        if (!current_data_hash.empty()) {
+            if (run_j.is_object() && run_j.contains("data_hash") &&
+                run_j.value("data_hash", "") == current_data_hash) {
+                report.data_matched = true;
+            } else {
+                report.differences.push_back("Data fingerprint differs or not recorded");
+            }
+        } else if (run_j.is_object() && run_j.contains("data_hash") &&
+                   run_j.contains("dataset_name") && run_j.contains("dataset_version")) {
+            const std::string ds_ref = run_j.value("dataset_name", "") + ":v" +
+                                       std::to_string(run_j.value("dataset_version", 1));
+            const std::string expected_dh = run_j.value("data_hash", "");
+            ArtifactStore arts;
+            auto art_res = arts.open(zwirl_dir) ? arts.get_artifact(ds_ref)
+                                                : core::Result<ArtifactRecord>{core::Error{
+                                                      core::ErrorCode::IoError, "ml.db open failed"}};
+            if (!art_res || art_res.value().content_hash != expected_dh) {
+                report.differences.push_back("Dataset artifact hash mismatch for " + ds_ref);
+            } else {
+                bool blobs_ok = true;
+                for (const auto& f : art_res.value().files) {
+                    const auto blob = zwirl_dir / "artifacts" / "blobs" / f.sha256;
+                    auto sh = core::sha256_file_hex(blob);
+                    if (!sh.ok() || sh.value() != f.sha256) {
+                        blobs_ok = false;
+                        report.differences.push_back("Dataset blob corrupt or missing: " +
+                                                     f.rel_path);
+                        break;
+                    }
+                }
+                report.data_matched = blobs_ok;
+            }
         } else {
-            report.differences.push_back("Data fingerprint differs or not recorded");
+            report.differences.push_back("Data not checked (no dataset fingerprint recorded)");
         }
-    } else {
-        report.differences.push_back("Data not checked (no dataset fingerprint recorded)");
     }
 
-    // 4. Checkpoint layer: pick latest checkpoint <= at_step and verify hash + format (D4).
+    // 4. Checkpoint layer: pick latest checkpoint <= at_step and verify hash + format (D4, N1).
     for (auto it = view.checkpoints.rbegin(); it != view.checkpoints.rend(); ++it) {
         if (std::filesystem::exists(it->path, ec)) {
-            auto h_res = core::Blake3Hash::from_file(it->path);
-            if (!h_res || h_res.value() != it->hash) {
+            bool hash_ok = false;
+            if (it->hash_algo == "sha256") {
+                auto sh = core::sha256_file_hex(it->path);
+                hash_ok = sh.ok() && (sh.value() == it->hash_hex);
+            } else {
+                auto h_res = core::Blake3Hash::from_file(it->path);
+                hash_ok = h_res.ok() && (h_res.value() == it->hash);
+            }
+            if (!hash_ok) {
                 report.differences.push_back("Checkpoint hash mismatch: " + it->path);
                 continue;
             }
@@ -300,7 +335,7 @@ core::Result<ReconstructReport> ReconstructEngine::resume_state(
                 break;
             }
             report.differences.push_back("Checkpoint format invalid: " + it->path);
-        } else if (obj_store.verify(it->hash).ok()) {
+        } else if (it->hash_algo == "blake3" && obj_store.verify(it->hash).ok()) {
             report.checkpoint_valid = true;
             report.selected_checkpoint = it->path;
             break;
@@ -310,7 +345,21 @@ core::Result<ReconstructReport> ReconstructEngine::resume_state(
         report.differences.push_back("All recorded checkpoints failed validation");
     }
 
-    // Compute ReproRating.
+    // Compute ReproRating and honest per-layer status (RP4).
+    report.code_status = report.code_restored ? "matched" : "different";
+    report.env_status = report.env_matched ? "matched"
+                        : (view.run.env_json.empty() || view.run.env_json == "{}") ? "not_checked"
+                                                                                   : "different";
+    report.data_status = report.data_matched ? "matched"
+                         : (view.run.params_json.find("data_hash") == std::string::npos)
+                             ? "not_checked"
+                             : "different";
+    report.checkpoint_status = view.checkpoints.empty() ? "not_checked"
+                               : (report.checkpoint_valid ? "matched" : "different");
+    report.hardware_status =
+        (view.run.hardware_json.empty() || view.run.hardware_json == "{}") ? "not_checked"
+                                                                           : "recorded";
+
     if (report.code_restored && report.env_matched && report.data_matched &&
         (view.checkpoints.empty() || report.checkpoint_valid)) {
         report.rating = ReproRating::ExactSetup;
@@ -332,6 +381,12 @@ core::Result<ReconstructReport> ReconstructEngine::resume_state(
         {"env_matched", report.env_matched},
         {"data_matched", report.data_matched},
         {"checkpoint_valid", report.checkpoint_valid},
+        {"layers",
+         {{"code", report.code_status},
+          {"env", report.env_status},
+          {"data", report.data_status},
+          {"checkpoint", report.checkpoint_status},
+          {"hardware", report.hardware_status}}},
         {"selected_checkpoint", report.selected_checkpoint},
         {"differences", report.differences},
         {"next_command", report.next_command},

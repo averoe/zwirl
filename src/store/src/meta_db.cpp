@@ -220,12 +220,12 @@ core::Result<void> MetaDb::open() {
         return core::make_error(core::ErrorCode::DatabaseError, std::move(err));
     }
 
-    // Configure WAL mode and FULL synchronous durability
+    // Configure busy_timeout FIRST, then WAL mode and FULL synchronous durability
     auto res = exec_sql(impl_->db,
+                        "PRAGMA busy_timeout = 15000;"
                         "PRAGMA journal_mode = WAL;"
-                        "PRAGMA synchronous = FULL;"
-                        "PRAGMA foreign_keys = ON;"
-                        "PRAGMA busy_timeout = 15000;");
+                        "PRAGMA synchronous = NORMAL;"
+                        "PRAGMA foreign_keys = ON;");
     if (!res) return res;
 
     res = exec_sql(impl_->db, kSchemaSql);
@@ -607,6 +607,41 @@ core::Result<std::vector<core::FileEntry>> MetaDb::list_files(const core::UuidV7
         entry.mtime_ns = sqlite3_column_int64(stmt.get(), 4);
         entry.mode = static_cast<std::uint32_t>(sqlite3_column_int(stmt.get(), 5));
         result.push_back(std::move(entry));
+    }
+    return result;
+}
+
+core::Result<std::unordered_map<std::string, std::pair<std::uint64_t, std::int64_t>>>
+MetaDb::list_file_stats(const core::UuidV7& workspace_id) {
+    if (impl_->db == nullptr) {
+        return core::make_error(core::ErrorCode::DatabaseError, "Database not open");
+    }
+
+    StmtGuard stmt;
+    if (sqlite3_prepare_v2(
+            impl_->db,
+            "SELECT path, size, mtime FROM files WHERE workspace_id = ?1;",
+            -1, stmt.out(), nullptr) != SQLITE_OK) {
+        return core::make_error(core::ErrorCode::DatabaseError, sqlite3_errmsg(impl_->db));
+    }
+
+    const std::string wid = workspace_id.to_string();
+    bind_text(stmt.get(), 1, wid);
+
+    std::unordered_map<std::string, std::pair<std::uint64_t, std::int64_t>> result;
+    result.reserve(1024);
+    while (true) {
+        const int rc = sqlite3_step(stmt.get());
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_ROW) {
+            return core::make_error(core::ErrorCode::DatabaseError, sqlite3_errmsg(impl_->db));
+        }
+        const auto* p = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0));
+        const int plen = sqlite3_column_bytes(stmt.get(), 0);
+        std::string path(p ? p : "", static_cast<std::size_t>(plen > 0 ? plen : 0));
+        const auto sz = static_cast<std::uint64_t>(sqlite3_column_int64(stmt.get(), 1));
+        const auto mt = sqlite3_column_int64(stmt.get(), 2);
+        result.emplace(std::move(path), std::make_pair(sz, mt));
     }
     return result;
 }

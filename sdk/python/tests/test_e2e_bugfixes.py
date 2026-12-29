@@ -587,6 +587,10 @@ class Native021E2ETests(unittest.TestCase):
     def test_q1_q3_q6_job_queue_and_e1_atomic_load(self) -> None:
         self._cli("init", "--owner", "alice", check=True)
         # Q1 + Q3 + Q6: submit failing command and run concurrently with 2 runners
+        # Q7: quoted single arg without --shell must be rejected
+        bad_sub = self._cli("submit", "python -c 'print(1)'")
+        self.assertNotEqual(bad_sub.returncode, 0)
+
         sub = self._cli(
             "submit", "--name", "my run", "--",
             sys.executable, "-c", "import sys; sys.exit(4)"
@@ -684,6 +688,170 @@ class Native021E2ETests(unittest.TestCase):
         csv_p.write_text(f'run_id,notes\n{rid},"line1\nline2, with comma"\n', encoding="utf-8")
         imp = self._cli("table-import", str(csv_p))
         self.assertEqual(imp.returncode, 0, imp.stdout + imp.stderr)
+
+
+class Report022BugfixTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self._old_cwd = os.getcwd()
+        os.chdir(self.root)
+
+    def tearDown(self) -> None:
+        zwirl._close_seg_handles()
+        os.chdir(self._old_cwd)
+        self._tmp.cleanup()
+
+    def _cli(self, *args: str, cwd: Path | None = None, check: bool = False) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(ZWIRL_EXE), *args],
+            cwd=str(cwd or self.root),
+            capture_output=True,
+            text=True,
+            check=check,
+        )
+
+    def test_k8_resume_step_across_processes_and_k9_db_pruning(self) -> None:
+        zwirl.init(str(self.root), run_id="run-k8")
+        zwirl.log({"loss": 1.0})
+        zwirl.log({"loss": 0.8})
+        zwirl.save_state(model={"epoch": 1})
+        zwirl.save_state(model={"epoch": 2})
+        zwirl.save_state(model={"epoch": 3}, keep_last=2)
+        zwirl._close_seg_handles()
+
+        # K9: ml_checkpoints only has 2 rows left
+        conn = sqlite3.connect(str(self.root / ".zwirl" / "ml.db"))
+        try:
+            cnt = conn.execute("SELECT COUNT(*) FROM ml_checkpoints WHERE run_id='run-k8'").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(cnt, 2)
+
+        # K8: fresh Python process with same run_id continues at step 2 instead of 0
+        proc = subprocess.run(
+            [
+                sys.executable, "-c",
+                f"import sys; sys.path.insert(0, {repr(str(REPO_ROOT / 'sdk' / 'python'))}); "
+                "import zwirl; zwirl.init('.', run_id='run-k8'); zwirl.log({'loss': 0.5})",
+            ],
+            cwd=str(self.root),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(proc.returncode, 0)
+        pts = _read_seg(self.root / ".zwirl" / "metrics" / "run-k8" / "loss.seg")
+        self.assertEqual([p[0] for p in pts], [0, 1, 2])
+
+    @unittest.skipUnless(ZWIRL_EXE.is_file(), "Native zwirl binary not built")
+    def test_k1_k2_gc_safety_and_n1_sdk_checkpoint_verify_and_d5_blob_hash(self) -> None:
+        self._cli("init", "--owner", "alice", check=True)
+        (self.root / "data.csv").write_text("x,y\n1,2\n", encoding="utf-8")
+        # N1 + D8: Python script logs dataset + checkpoint during zwirl run, then reconstruct verifies both
+        script = self.root / "train_n1.py"
+        script.write_text(
+            f"import sys; sys.path.insert(0, {repr(str(REPO_ROOT / 'sdk' / 'python'))})\n"
+            "import zwirl\n"
+            "zwirl.init('.')\n"
+            "zwirl.log_dataset('data.csv', name='ds')\n"
+            "zwirl.log({'acc': 0.9}, step=1)\n"
+            "zwirl.save_state(step=1, model={'w': [1, 2]})\n",
+            encoding="utf-8",
+        )
+        self._cli("run", "--", sys.executable, str(script), check=True)
+        conn = sqlite3.connect(str(self.root / ".zwirl" / "ml.db"))
+        try:
+            rid = conn.execute("SELECT run_id FROM ml_runs ORDER BY started_at_ms DESC LIMIT 1").fetchone()[0]
+        finally:
+            conn.close()
+
+        rec = self._cli("--json", "reconstruct", rid, "--resume", check=True)
+        rep = json.loads(rec.stdout)
+        self.assertTrue(rep["code_restored"], rep)
+        self.assertTrue(rep["checkpoint_valid"], rep)
+        self.assertTrue(rep["data_matched"], rep)
+
+        # K2: save twice, gc, then share + health --full must succeed
+        (self.root / "f.txt").write_text("v1\n", encoding="utf-8")
+        self._cli("save", "s1", check=True)
+        (self.root / "f.txt").write_text("v2\n", encoding="utf-8")
+        self._cli("save", "s2", check=True)
+        gc_dry = self._cli("gc", "--dry-run", check=True)
+        self.assertIn("Dry-run", gc_dry.stdout)
+        self._cli("gc", check=True)
+        hub = self.root / "hub_k2"
+        sh = self._cli("share", "--hub", str(hub))
+        self.assertEqual(sh.returncode, 0, sh.stdout + sh.stderr)
+
+        # D5: replace stored model blob with same-size different bytes -> health --full & model-fetch must fail
+        art = self.root / "m.safetensors"
+        hdr = b'{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}'
+        art.write_bytes(len(hdr).to_bytes(8, "little") + hdr + b"\x00\x00\x00\x00")
+        ares = zwirl.log_artifact(art, name="m_art", kind="checkpoint", zwirl_dir=self.root / ".zwirl", run_id=rid)
+        self._cli("model-register", "m_d5", "--run", rid, "--artifact", "m_art:v1", check=True)
+        blob_file = self.root / ".zwirl" / "artifacts" / "blobs" / ares["content_hash"]
+        # Find the file blob inside blobs dir
+        for bf in (self.root / ".zwirl" / "artifacts" / "blobs").iterdir():
+            orig = bf.read_bytes()
+            bf.write_bytes(bytes([b ^ 0xFF for b in orig]))  # exact same size, different content
+        self.assertNotEqual(self._cli("health", "--full").returncode, 0)
+        self.assertNotEqual(self._cli("model-fetch", "m_d5:v1").returncode, 0)
+
+    @unittest.skipUnless(ZWIRL_EXE.is_file(), "Native zwirl binary not built")
+    def test_k3_conflict_resolve_share_and_k4_subfolder_and_k10(self) -> None:
+        p1 = self.root / "p1"
+        p2 = self.root / "p2"
+        hub = self.root / "hub"
+        p1.mkdir()
+        p2.mkdir()
+        self._cli("init", "--owner", "alice", cwd=p1, check=True)
+        (p1 / "shared.txt").write_text("base\n", encoding="utf-8")
+        self._cli("save", "base", cwd=p1, check=True)
+        self._cli("share", "--hub", str(hub), cwd=p1, check=True)
+
+        # K4: run a script inside a subfolder using relative path
+        sub = p1 / "scripts"
+        sub.mkdir()
+        (sub / "sub_train.py").write_text("print('SUBFOLDER_OK')\n", encoding="utf-8")
+        rsub = self._cli("run", "--", sys.executable, "sub_train.py", cwd=sub)
+        self.assertEqual(rsub.returncode, 0, rsub.stdout + rsub.stderr)
+        self.assertIn("SUBFOLDER_OK", rsub.stdout)
+
+        # K10: invalid webhook URL rejected by alert-add
+        self.assertNotEqual(
+            self._cli("alert-add", "--name", "bad", "--condition", "status == failed",
+                      "--sink", "webhook", "--target", "file:///etc/passwd", cwd=p1).returncode,
+            0,
+        )
+
+        # K3: create conflict on p1 vs p2, list conflicts, resolve, then share
+        ws_id = ""
+        for line in (p1 / ".zwirl" / "config.toml").read_text(encoding="utf-8").splitlines():
+            if "active_workspace_id" in line:
+                ws_id = line.split("=")[1].strip().strip("'\"")
+        self._cli("init", "--owner", "bob", cwd=p2, check=True)
+        # First p2 fetches & pulls base so p2 shares common ancestor with p1
+        self._cli("fetch", "--hub", str(hub), "--workspace", ws_id, cwd=p2, check=True)
+        self._cli("pull", "--hub", str(hub), "--workspace", ws_id, cwd=p2, check=True)
+
+        # Push conflicting change from p1
+        (p1 / "shared.txt").write_text("alice-edit\n", encoding="utf-8")
+        self._cli("save", "alice", cwd=p1, check=True)
+        self._cli("share", "--hub", str(hub), cwd=p1, check=True)
+
+        # p2 has its own edit to shared.txt
+        (p2 / "shared.txt").write_text("bob-edit\n", encoding="utf-8")
+        self._cli("save", "bob", cwd=p2, check=True)
+        self._cli("fetch", "--hub", str(hub), "--workspace", ws_id, cwd=p2, check=True)
+        pl = self._cli("pull", "--hub", str(hub), "--workspace", ws_id, cwd=p2)
+        self.assertNotEqual(pl.returncode, 0)
+        self.assertIn("<<<<<<< ours", (p2 / "shared.txt").read_text(encoding="utf-8"))
+        confs = self._cli("conflicts", cwd=p2, check=True)
+        self.assertIn("shared.txt", confs.stdout)
+        self._cli("resolve", "shared.txt", "--ours", cwd=p2, check=True)
+        self.assertEqual((p2 / "shared.txt").read_text(encoding="utf-8"), "bob-edit\n")
+        self.assertEqual(self._cli("conflicts", cwd=p2, check=True).stdout.strip(), "No open conflicts.")
 
 
 if __name__ == "__main__":

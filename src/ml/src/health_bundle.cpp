@@ -75,19 +75,25 @@ core::Result<DeepHealthReport> HealthChecker::run_deep_check(
         const auto obj_dir = zwirl_dir / "objects";
         std::size_t limit = full_verify ? std::size_t(-1) : 25;
         std::vector<core::Blake3Hash> hashes;
-        for (const auto& entry :
-             std::filesystem::recursive_directory_iterator(obj_dir, ec)) {
-            if (!entry.is_regular_file()) continue;
-            if (hashes.size() >= limit) break;
-            std::string shard = entry.path().parent_path().filename().string();
-            std::string rest = entry.path().filename().string();
-            if (shard.size() == 2 && rest.size() == 62) {
-                auto h = core::Blake3Hash::parse(shard + rest);
-                if (h.ok()) hashes.push_back(h.value());
+        for (const auto& shard_entry : std::filesystem::directory_iterator(obj_dir, ec)) {
+            if (!shard_entry.is_directory(ec)) continue;
+            const std::string shard = shard_entry.path().filename().string();
+            if (shard.size() != 2) continue;
+            for (const auto& entry : std::filesystem::directory_iterator(shard_entry.path(), ec)) {
+                if (!entry.is_regular_file(ec)) continue;
+                const std::string rest = entry.path().filename().string();
+                if (rest.size() == 62) {
+                    auto h = core::Blake3Hash::parse(shard + rest);
+                    if (h.ok()) {
+                        hashes.push_back(h.value());
+                        if (hashes.size() >= limit) break;
+                    }
+                }
             }
+            if (hashes.size() >= limit) break;
         }
         const unsigned n_threads = full_verify
-                                       ? std::max(1u, std::min(8u, std::thread::hardware_concurrency()))
+                                       ? std::max(2u, std::min(8u, std::thread::hardware_concurrency()))
                                        : 1u;
         if (n_threads <= 1 || hashes.size() < 16) {
             for (const auto& h : hashes) {
@@ -192,6 +198,13 @@ core::Result<DeepHealthReport> HealthChecker::run_deep_check(
                             out.healthy = false;
                             out.warnings.push_back("Missing or corrupt artifact blob for " + ref +
                                                    ": " + f.rel_path);
+                        } else {
+                            auto actual_sha = core::sha256_file_hex(blob);
+                            if (!actual_sha.ok() || actual_sha.value() != f.sha256) {
+                                out.healthy = false;
+                                out.warnings.push_back("Artifact blob hash mismatch for " + ref +
+                                                       ": " + f.rel_path);
+                            }
                         }
                     }
                     ++verified_arts;

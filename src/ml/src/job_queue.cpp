@@ -173,8 +173,8 @@ core::Result<void> JobQueue::open(const std::filesystem::path& zwirl_dir) {
         close();
         return core::Error{core::ErrorCode::IoError, err};
     }
-    sqlite3_exec(db_, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "PRAGMA busy_timeout=15000;", nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr);
     return ensure_schema();
 }
 

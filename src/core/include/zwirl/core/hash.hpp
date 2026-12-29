@@ -49,4 +49,10 @@ private:
     std::array<std::uint8_t, kByteSize> bytes_{};
 };
 
+/// Computes lowercase hex SHA-256 digest of a byte span.
+[[nodiscard]] std::string sha256_hex(std::span<const std::byte> data);
+
+/// Computes lowercase hex SHA-256 digest of a file on disk.
+[[nodiscard]] Result<std::string> sha256_file_hex(const std::filesystem::path& path);
+
 }  // namespace zwirl::core

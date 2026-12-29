@@ -9,6 +9,8 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 struct sqlite3;
@@ -58,6 +60,9 @@ public:
         const core::UuidV7& workspace_id, std::string_view path);
     [[nodiscard]] core::Result<std::vector<core::FileEntry>> list_files(
         const core::UuidV7& workspace_id);
+    /// Fast path for scan_and_commit: returns path -> (size, mtime_ns) without sorting or hash parsing.
+    [[nodiscard]] core::Result<std::unordered_map<std::string, std::pair<std::uint64_t, std::int64_t>>>
+    list_file_stats(const core::UuidV7& workspace_id);
     [[nodiscard]] core::Result<void> replace_workspace_files(
         const core::UuidV7& workspace_id, std::span<const core::FileEntry> entries);
 

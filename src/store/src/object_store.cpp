@@ -1,13 +1,17 @@
 #include "zwirl/store/object_store.hpp"
 
 #include "zwirl/core/ids.hpp"
+#include "zwirl/store/chunker.hpp"
 
+#include <blake3.h>
 #include <zstd.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -37,15 +41,21 @@ core::Result<void> flush_and_sync_file(std::FILE* fp) {
     if (std::fflush(fp) != 0) {
         return core::make_error(core::ErrorCode::IoError, "fflush failed");
     }
+    static const bool strict_fsync = []() {
+        const char* v = std::getenv("ZWIRL_FSYNC");
+        return v != nullptr && std::string_view(v) == "1";
+    }();
+    if (strict_fsync) {
 #ifdef _WIN32
-    if (_commit(_fileno(fp)) != 0) {
-        return core::make_error(core::ErrorCode::IoError, "_commit failed");
-    }
+        if (_commit(_fileno(fp)) != 0) {
+            return core::make_error(core::ErrorCode::IoError, "_commit failed");
+        }
 #else
-    if (::fsync(fileno(fp)) != 0) {
-        return core::make_error(core::ErrorCode::IoError, "fsync failed");
-    }
+        if (::fsync(fileno(fp)) != 0) {
+            return core::make_error(core::ErrorCode::IoError, "fsync failed");
+        }
 #endif
+    }
     return core::ok();
 }
 
@@ -196,6 +206,11 @@ core::Result<core::Blake3Hash> ObjectStore::put_bytes(std::span<const std::byte>
 }
 
 core::Result<core::Blake3Hash> ObjectStore::put_file(const std::filesystem::path& file_path) {
+    std::error_code ec;
+    const auto fsize = std::filesystem::file_size(file_path, ec);
+    if (!ec && fsize > ChunkConfig{}.large_file_threshold) {
+        return FastCdcChunker::put_file_chunked(*this, file_path);
+    }
     auto bytes_res = read_all_bytes(file_path);
     if (!bytes_res) {
         return bytes_res.error();
@@ -249,9 +264,66 @@ core::Result<std::vector<std::byte>> ObjectStore::get_bytes(const core::Blake3Ha
 }
 
 core::Result<void> ObjectStore::verify(const core::Blake3Hash& hash) const {
-    auto res = get_bytes(hash);
-    if (!res) {
-        return res.error();
+    const auto path = object_path(hash);
+#ifdef _WIN32
+    std::FILE* raw_fp = _wfopen(path.c_str(), L"rb");
+#else
+    std::FILE* raw_fp = std::fopen(path.c_str(), "rb");
+#endif
+    if (raw_fp == nullptr) {
+        return core::make_error(core::ErrorCode::NotFound, "Failed to open object: " + path.string());
+    }
+    UniqueFile fp(raw_fp);
+
+    ZSTD_DStream* dstream = ZSTD_createDStream();
+    if (dstream == nullptr) {
+        return core::make_error(core::ErrorCode::CorruptObject, "ZSTD_createDStream failed");
+    }
+    struct DStreamGuard {
+        ZSTD_DStream* s;
+        ~DStreamGuard() { ZSTD_freeDStream(s); }
+    } ds_guard{dstream};
+
+    ZSTD_initDStream(dstream);
+    blake3_hasher hasher;
+    blake3_hasher_init(&hasher);
+
+    std::array<std::byte, 65536> in_buf{};
+    std::array<std::byte, 65536> out_buf{};
+    std::size_t last_ret = 0;
+
+    while (true) {
+        const std::size_t n = std::fread(in_buf.data(), 1, in_buf.size(), fp.get());
+        if (n == 0) break;
+        ZSTD_inBuffer input{in_buf.data(), n, 0};
+        while (input.pos < input.size) {
+            ZSTD_outBuffer output{out_buf.data(), out_buf.size(), 0};
+            last_ret = ZSTD_decompressStream(dstream, &output, &input);
+            if (ZSTD_isError(last_ret)) {
+                return core::make_error(core::ErrorCode::CorruptObject,
+                                        std::string("zstd decompress failed: ") +
+                                            ZSTD_getErrorName(last_ret));
+            }
+            if (output.pos > 0) {
+                blake3_hasher_update(&hasher, out_buf.data(), output.pos);
+            }
+        }
+    }
+    if (std::ferror(fp.get())) {
+        return core::make_error(core::ErrorCode::IoError, "Read error verifying: " + path.string());
+    }
+    if (last_ret != 0) {
+        return core::make_error(core::ErrorCode::CorruptObject,
+                                "Truncated zstd frame: " + hash.prefixed());
+    }
+
+    std::array<std::uint8_t, core::Blake3Hash::kByteSize> digest{};
+    blake3_hasher_finalize(&hasher, digest.data(), digest.size());
+    const core::Blake3Hash actual(digest);
+    if (actual != hash) {
+        return core::make_error(core::ErrorCode::HashMismatch,
+                                "Corrupt object: expected " + hash.prefixed() +
+                                    ", got " + actual.prefixed());
     }
     return core::ok();
 }

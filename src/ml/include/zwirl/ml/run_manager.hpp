@@ -130,6 +130,7 @@ private:
     RunManager& runs,
     const std::vector<std::string>& command_args,
     std::string experiment = "default",
-    std::string name = "");
+    std::string name = "",
+    std::filesystem::path working_dir = {});
 
 }  // namespace zwirl::ml

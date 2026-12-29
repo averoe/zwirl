@@ -1,6 +1,8 @@
 #include "zwirl/hub/hub_server.hpp"
 
+#include "zwirl/core/hash.hpp"
 #include "zwirl/core/snapshot.hpp"
+#include "zwirl/security/rbac.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -9,9 +11,16 @@
 #include <atomic>
 #include <cctype>
 #include <charconv>
+#include <chrono>
+#include <condition_variable>
+#include <fstream>
+#include <mutex>
 #include <optional>
+#include <queue>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -99,9 +108,98 @@ struct HubServer::Impl {
     SocketHandle listen_sock{kInvalidSocket};
     std::uint16_t bound_port{0};
     std::thread accept_thread;
+    std::mutex queue_mu;
+    std::condition_variable queue_cv;
+    std::queue<SocketHandle> client_queue;
+    std::vector<std::thread> worker_threads;
+
+    struct TokenRecord {
+        std::string token_sha256;
+        std::string actor_id;
+        std::string role;  // viewer | contributor | approver | admin
+        std::int64_t expires_at_epoch_s{0};
+        bool revoked{false};
+    };
+    std::mutex rbac_mu;
+    std::vector<TokenRecord> rbac_tokens;
+    security::AuditLog audit_log;
+    std::unordered_map<std::string, std::vector<std::int64_t>> auth_failures;
 
     explicit Impl(HubServerConfig cfg)
-        : config(std::move(cfg)), backend(config.data_dir) {}
+        : config(std::move(cfg)), backend(config.data_dir) {
+        load_rbac_tokens();
+    }
+
+    static std::int64_t epoch_s() {
+        using namespace std::chrono;
+        return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
+    }
+
+    static int role_rank(std::string_view r) noexcept {
+        if (r == "admin") return 4;
+        if (r == "approver") return 3;
+        if (r == "contributor") return 2;
+        if (r == "viewer") return 1;
+        return 0;
+    }
+
+    void load_rbac_tokens() {
+        const auto p = config.data_dir / "rbac_tokens.json";
+        std::ifstream in(p);
+        if (!in.is_open()) return;
+        auto j = nlohmann::json::parse(in, nullptr, false);
+        if (!j.is_array()) return;
+        std::lock_guard<std::mutex> lk(rbac_mu);
+        rbac_tokens.clear();
+        for (const auto& item : j) {
+            TokenRecord tr;
+            tr.token_sha256 = item.value("token_sha256", "");
+            tr.actor_id = item.value("actor_id", "");
+            tr.role = item.value("role", "viewer");
+            tr.expires_at_epoch_s = item.value("expires_at_epoch_s", std::int64_t{0});
+            tr.revoked = item.value("revoked", false);
+            if (!tr.token_sha256.empty() && !tr.actor_id.empty()) {
+                rbac_tokens.push_back(std::move(tr));
+            }
+        }
+    }
+
+    void save_rbac_tokens_locked() const {
+        std::error_code ec;
+        std::filesystem::create_directories(config.data_dir, ec);
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& tr : rbac_tokens) {
+            arr.push_back({{"token_sha256", tr.token_sha256},
+                           {"actor_id", tr.actor_id},
+                           {"role", tr.role},
+                           {"expires_at_epoch_s", tr.expires_at_epoch_s},
+                           {"revoked", tr.revoked}});
+        }
+        std::ofstream out(config.data_dir / "rbac_tokens.json", std::ios::trunc);
+        if (out.is_open()) out << arr.dump(2) << "\n";
+    }
+
+    void worker_loop() {
+        while (true) {
+            SocketHandle client = kInvalidSocket;
+            {
+                std::unique_lock<std::mutex> lk(queue_mu);
+                queue_cv.wait(lk, [this] {
+                    return !client_queue.empty() || !running.load(std::memory_order_acquire);
+                });
+                if (client_queue.empty() && !running.load(std::memory_order_acquire)) {
+                    return;
+                }
+                client = client_queue.front();
+                client_queue.pop();
+            }
+            try {
+                handle_client(client);
+            } catch (...) {
+                close_socket(client);
+            }
+        }
+    }
 
     std::string handle_request(std::string_view method,
                                std::string_view target,
@@ -114,10 +212,47 @@ struct HubServer::Impl {
             return make_http_response(200, "OK", "application/json", R"({"status":"ok"})");
         }
 
-        if (!config.auth_token.empty()) {
-            const std::string expected = "Bearer " + config.auth_token;
-            if (auth_header != expected) {
-                return json_err(401, "unauthorized");
+        std::string actor = "anonymous";
+        std::string role = "admin";
+        {
+            std::lock_guard<std::mutex> lk(rbac_mu);
+            const std::int64_t now = epoch_s();
+            auto& fails = auth_failures["client"];
+            std::erase_if(fails, [now](std::int64_t ts) { return (now - ts) > 60; });
+            if (fails.size() >= 10) {
+                audit_log.record("unknown", std::string(method) + " " + std::string(target),
+                                 std::string(target), false, "rate_limited");
+                return json_err(429, "too many failed auth attempts");
+            }
+            if (!config.auth_token.empty() || !rbac_tokens.empty()) {
+                std::string token;
+                if (auth_header.rfind("Bearer ", 0) == 0) {
+                    token = auth_header.substr(7);
+                }
+                bool authed = false;
+                if (!config.auth_token.empty() && token == config.auth_token) {
+                    actor = "admin";
+                    role = "admin";
+                    authed = true;
+                } else if (!token.empty()) {
+                    const std::string th = core::sha256_hex(
+                        std::as_bytes(std::span{token.data(), token.size()}));
+                    for (const auto& tr : rbac_tokens) {
+                        if (tr.token_sha256 == th && !tr.revoked &&
+                            (tr.expires_at_epoch_s == 0 || now < tr.expires_at_epoch_s)) {
+                            actor = tr.actor_id;
+                            role = tr.role;
+                            authed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!authed) {
+                    fails.push_back(now);
+                    audit_log.record("unknown", std::string(method) + " " + std::string(target),
+                                     std::string(target), false, "unauthorized");
+                    return json_err(401, "unauthorized");
+                }
             }
         }
 
@@ -126,6 +261,87 @@ struct HubServer::Impl {
             (q_pos == std::string_view::npos) ? target : target.substr(0, q_pos);
         const std::string_view query =
             (q_pos == std::string_view::npos) ? std::string_view{} : target.substr(q_pos + 1);
+
+        // Enforce RBAC role per endpoint
+        int required_rank = 1;  // viewer
+        if (path.rfind("/v1/admin/", 0) == 0) {
+            required_rank = 4;  // admin
+        } else if (path == "/v1/models/promote") {
+            required_rank = 3;  // approver
+        } else if (method == "POST" || method == "PUT" || method == "DELETE") {
+            required_rank = 2;  // contributor
+        }
+        if (role_rank(role) < required_rank) {
+            std::lock_guard<std::mutex> lk(rbac_mu);
+            audit_log.record(actor, std::string(method) + " " + std::string(path),
+                             std::string(path), false, "forbidden_role_" + role);
+            return json_err(403, "forbidden");
+        }
+        {
+            std::lock_guard<std::mutex> lk(rbac_mu);
+            audit_log.record(actor, std::string(method) + " " + std::string(path),
+                             std::string(path), true, "allowed");
+        }
+
+        if (path == "/v1/admin/tokens" && method == "POST") {
+            auto j = nlohmann::json::parse(body, nullptr, false);
+            if (j.is_discarded() || !j.contains("actor_id") || !j.contains("token")) {
+                return json_err(400, "expected actor_id, token, optional role, expires_in_s");
+            }
+            const std::string tok = j.value("token", "");
+            const std::string act = j.value("actor_id", "");
+            const std::string r = j.value("role", "viewer");
+            if (tok.empty() || act.empty() || role_rank(r) == 0) {
+                return json_err(400, "invalid actor_id, token, or role");
+            }
+            const std::int64_t exp_in = j.value("expires_in_s", std::int64_t{0});
+            TokenRecord tr;
+            tr.token_sha256 = core::sha256_hex(std::as_bytes(std::span{tok.data(), tok.size()}));
+            tr.actor_id = act;
+            tr.role = r;
+            tr.expires_at_epoch_s = (exp_in > 0) ? (epoch_s() + exp_in) : 0;
+            std::lock_guard<std::mutex> lk(rbac_mu);
+            rbac_tokens.push_back(std::move(tr));
+            save_rbac_tokens_locked();
+            return make_http_response(200, "OK", "application/json", R"({"ok":true})");
+        }
+
+        if (path == "/v1/admin/revoke" && method == "POST") {
+            auto j = nlohmann::json::parse(body, nullptr, false);
+            if (j.is_discarded() || !j.contains("actor_id")) {
+                return json_err(400, "expected actor_id");
+            }
+            const std::string act = j.value("actor_id", "");
+            std::lock_guard<std::mutex> lk(rbac_mu);
+            std::size_t count = 0;
+            for (auto& tr : rbac_tokens) {
+                if (tr.actor_id == act && !tr.revoked) {
+                    tr.revoked = true;
+                    ++count;
+                }
+            }
+            save_rbac_tokens_locked();
+            return make_http_response(200, "OK", "application/json",
+                                      nlohmann::json{{"revoked", count}}.dump());
+        }
+
+        if (path == "/v1/audit" && method == "GET") {
+            std::lock_guard<std::mutex> lk(rbac_mu);
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& e : audit_log.entries()) {
+                arr.push_back({{"seq", e.seq},
+                               {"actor_id", e.actor_id},
+                               {"action", e.action},
+                               {"resource", e.resource},
+                               {"allowed", e.allowed},
+                               {"reason", e.reason},
+                               {"entry_hash", e.entry_hash.prefixed()}});
+            }
+            return make_http_response(
+                200, "OK", "application/json",
+                nlohmann::json{{"chain_valid", audit_log.verify_chain()}, {"entries", std::move(arr)}}
+                    .dump());
+        }
 
         if (path == "/v1/hello" && method == "POST") {
             auto j = nlohmann::json::parse(body, nullptr, false);
@@ -543,13 +759,15 @@ struct HubServer::Impl {
                 if (!running.load(std::memory_order_acquire)) break;
                 continue;
             }
-            std::thread([this, client] {
-                try {
-                    handle_client(client);
-                } catch (...) {
+            {
+                std::lock_guard<std::mutex> lk(queue_mu);
+                if (client_queue.size() >= 256) {
                     close_socket(client);
+                    continue;
                 }
-            }).detach();
+                client_queue.push(client);
+            }
+            queue_cv.notify_one();
         }
     }
 };
@@ -616,6 +834,12 @@ core::Result<void> HubServer::start() {
     }
 
     impl_->running.store(true, std::memory_order_release);
+    impl_->worker_threads.clear();
+    const std::size_t n_workers = 8;
+    impl_->worker_threads.reserve(n_workers);
+    for (std::size_t i = 0; i < n_workers; ++i) {
+        impl_->worker_threads.emplace_back([this] { impl_->worker_loop(); });
+    }
     impl_->accept_thread = std::thread([this] { impl_->serve_loop(); });
     return core::ok();
 }
@@ -625,7 +849,17 @@ void HubServer::stop() noexcept {
     if (!impl_->running.exchange(false, std::memory_order_acq_rel)) return;
     close_socket(impl_->listen_sock);
     impl_->listen_sock = kInvalidSocket;
+    impl_->queue_cv.notify_all();
     if (impl_->accept_thread.joinable()) impl_->accept_thread.join();
+    for (auto& t : impl_->worker_threads) {
+        if (t.joinable()) t.join();
+    }
+    impl_->worker_threads.clear();
+    std::lock_guard<std::mutex> lk(impl_->queue_mu);
+    while (!impl_->client_queue.empty()) {
+        close_socket(impl_->client_queue.front());
+        impl_->client_queue.pop();
+    }
 }
 
 std::uint16_t HubServer::port() const noexcept {

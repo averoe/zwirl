@@ -30,6 +30,8 @@ struct CheckpointRecord {
     std::int64_t step{0};
     std::string path;
     core::Blake3Hash hash;
+    std::string hash_algo{"blake3"};
+    std::string hash_hex;
     CheckpointFormat format{CheckpointFormat::Generic};
     std::uint64_t size_bytes{0};
     bool pinned{false};

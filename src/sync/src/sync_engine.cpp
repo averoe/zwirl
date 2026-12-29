@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <nlohmann/json.hpp>
 #include <set>
 #include <unordered_map>
 
@@ -93,6 +94,68 @@ std::set<std::string> extract_identifiers(std::string_view text) {
         ids.insert(cur);
     }
     return ids;
+}
+
+void persist_conflicts_to_disk(agent::WorkspaceAgent& agent,
+                               const std::vector<merge::ConflictItem>& conflicts,
+                               const std::optional<core::Blake3Hash>& pre_merge_head,
+                               const core::Blake3Hash& remote_head) {
+    std::error_code ec;
+    const auto zwirl_dir = agent.project_root() / ".zwirl";
+    {
+        nlohmann::json ms = {
+            {"in_progress", true},
+            {"pre_merge_head", pre_merge_head ? pre_merge_head->prefixed() : ""},
+            {"remote_head", remote_head.prefixed()},
+        };
+        std::ofstream mfile(zwirl_dir / "merge_state.json", std::ios::trunc);
+        if (mfile.is_open()) {
+            mfile << ms.dump(2) << "\n";
+        }
+    }
+    for (const auto& c : conflicts) {
+        (void)agent.db().upsert_conflict(store::MetaDb::ConflictRecord{
+            c.id, "content", c.file_id, c.base, c.ours, c.theirs, "open"});
+        const auto dest = agent.project_root() / c.path;
+        if (dest.has_parent_path()) {
+            std::filesystem::create_directories(dest.parent_path(), ec);
+        }
+        std::string ours_txt, theirs_txt;
+        bool ours_bin = false, theirs_bin = false;
+        if (c.ours) {
+            auto ob = agent.objects().get_bytes(*c.ours);
+            if (ob) {
+                ours_bin = merge::is_binary_bytes(ob.value());
+                ours_txt.assign(reinterpret_cast<const char*>(ob.value().data()), ob.value().size());
+            }
+        }
+        if (c.theirs) {
+            auto tb = agent.objects().get_bytes(*c.theirs);
+            if (tb) {
+                theirs_bin = merge::is_binary_bytes(tb.value());
+                theirs_txt.assign(reinterpret_cast<const char*>(tb.value().data()), tb.value().size());
+            }
+        }
+        if (!ours_bin && !theirs_bin) {
+            std::ofstream out(dest, std::ios::binary | std::ios::trunc);
+            if (out.is_open()) {
+                out << "<<<<<<< ours\n" << ours_txt;
+                if (!ours_txt.empty() && ours_txt.back() != '\n') out << "\n";
+                out << "=======\n" << theirs_txt;
+                if (!theirs_txt.empty() && theirs_txt.back() != '\n') out << "\n";
+                out << ">>>>>>> theirs\n";
+            }
+        } else {
+            if (!ours_txt.empty()) {
+                std::ofstream o1(dest.string() + ".ours", std::ios::binary | std::ios::trunc);
+                o1.write(ours_txt.data(), static_cast<std::streamsize>(ours_txt.size()));
+            }
+            if (!theirs_txt.empty()) {
+                std::ofstream o2(dest.string() + ".theirs", std::ios::binary | std::ios::trunc);
+                o2.write(theirs_txt.data(), static_cast<std::streamsize>(theirs_txt.size()));
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -226,17 +289,8 @@ core::Result<SyncResult> SyncEngine::sync_workspace(
         if (!merge_res) return merge_res.error();
 
         if (merge_res.value().has_conflicts()) {
-            for (const auto& c : merge_res.value().conflicts) {
-                (void)agent.db().upsert_conflict(store::MetaDb::ConflictRecord{
-                    c.id,
-                    "content",
-                    c.file_id,
-                    c.base,
-                    c.ours,
-                    c.theirs,
-                    "open",
-                });
-            }
+            persist_conflicts_to_disk(agent, merge_res.value().conflicts, ws.local_head,
+                                      *remote_head);
             out.synced = false;
             out.had_conflicts = true;
             out.conflicts = std::move(merge_res.value().conflicts);
@@ -392,7 +446,6 @@ core::Result<SyncResult> SyncEngine::pull(
     auto remote_snap_res = download_snapshot_and_objects(agent, hub, remote_snapshot_id);
     if (!remote_snap_res) return remote_snap_res.error();
 
-    auto base_snap_res = agent.db().get_snapshot(common_base_id);
     auto load_tree = [&](const core::Blake3Hash& tree_hash) -> core::Result<core::TreeObject> {
         auto tb = agent.objects().get_bytes(tree_hash);
         if (!tb) return tb.error();
@@ -400,16 +453,19 @@ core::Result<SyncResult> SyncEngine::pull(
     };
 
     core::TreeObject base_tree_val;
-    if (!base_snap_res || !base_snap_res.value().has_value()) {
-        auto dl = download_snapshot_and_objects(agent, hub, common_base_id);
-        if (!dl) return dl.error();
-        auto bt = load_tree(dl.value().tree);
-        if (!bt) return bt.error();
-        base_tree_val = std::move(bt.value());
-    } else {
-        auto bt = load_tree(base_snap_res.value()->tree);
-        if (!bt) return bt.error();
-        base_tree_val = std::move(bt.value());
+    if (common_base_id != core::Blake3Hash{}) {
+        auto base_snap_res = agent.db().get_snapshot(common_base_id);
+        if (!base_snap_res || !base_snap_res.value().has_value()) {
+            auto dl = download_snapshot_and_objects(agent, hub, common_base_id);
+            if (!dl) return dl.error();
+            auto bt = load_tree(dl.value().tree);
+            if (!bt) return bt.error();
+            base_tree_val = std::move(bt.value());
+        } else {
+            auto bt = load_tree(base_snap_res.value()->tree);
+            if (!bt) return bt.error();
+            base_tree_val = std::move(bt.value());
+        }
     }
 
     auto ours_t = load_tree(cp_res.value().tree);
@@ -445,10 +501,8 @@ core::Result<SyncResult> SyncEngine::pull(
 
     SyncResult out;
     if (merge_res.value().has_conflicts()) {
-        for (const auto& c : merge_res.value().conflicts) {
-            (void)agent.db().upsert_conflict(store::MetaDb::ConflictRecord{
-                c.id, "content", c.file_id, c.base, c.ours, c.theirs, "open"});
-        }
+        persist_conflicts_to_disk(agent, merge_res.value().conflicts, cp_res.value().id,
+                                  remote_snapshot_id);
         out.had_conflicts = true;
         out.conflicts = std::move(merge_res.value().conflicts);
         return out;

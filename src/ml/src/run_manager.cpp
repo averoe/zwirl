@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -170,7 +171,36 @@ std::string detect_hardware_json() {
 #else
     const std::string os_name = "linux";
 #endif
-    return nlohmann::json{{"os", os_name}}.dump();
+    const unsigned int cpus = std::thread::hardware_concurrency();
+    return nlohmann::json{{"os", os_name}, {"cpu_threads", cpus}}.dump();
+}
+
+std::string detect_git_json(const std::filesystem::path& project_root) {
+    const auto git_head = project_root / ".git" / "HEAD";
+    std::ifstream in(git_head);
+    if (!in.is_open()) return "{}";
+    std::string head_line;
+    std::getline(in, head_line);
+    while (!head_line.empty() && (head_line.back() == '\r' || head_line.back() == '\n')) {
+        head_line.pop_back();
+    }
+    nlohmann::json j = nlohmann::json::object();
+    if (head_line.rfind("ref: ", 0) == 0) {
+        const std::string ref = head_line.substr(5);
+        j["branch"] = ref;
+        std::ifstream rin(project_root / ".git" / ref);
+        if (rin.is_open()) {
+            std::string commit;
+            std::getline(rin, commit);
+            while (!commit.empty() && (commit.back() == '\r' || commit.back() == '\n')) {
+                commit.pop_back();
+            }
+            if (!commit.empty()) j["commit"] = commit;
+        }
+    } else if (!head_line.empty()) {
+        j["commit"] = head_line;
+    }
+    return j.dump();
 }
 
 std::string detect_env_json(agent::WorkspaceAgent& agent) {
@@ -261,11 +291,39 @@ core::Result<void> RunManager::open() {
     }
 
     auto res = exec_ml_sql(impl_->db,
+                           "PRAGMA busy_timeout = 15000;"
                            "PRAGMA journal_mode = WAL;"
-                           "PRAGMA synchronous = FULL;"
-                           "PRAGMA busy_timeout = 5000;");
-    if (!res) return res;
-    return exec_ml_sql(impl_->db, kMlSchemaSql);
+                           "PRAGMA synchronous = NORMAL;");
+    if (res) res = exec_ml_sql(impl_->db, kMlSchemaSql);
+    if (!res) {
+        const std::string msg = res.error().message;
+        if (msg.find("not a database") != std::string::npos ||
+            msg.find("malformed") != std::string::npos ||
+            msg.find("corrupt") != std::string::npos) {
+            sqlite3_close(impl_->db);
+            impl_->db = nullptr;
+            const auto backup =
+                impl_->zwirl_dir / ("ml.db.corrupt." + std::to_string(now_ms()));
+            std::filesystem::rename(db_path, backup, ec);
+            std::filesystem::remove(db_path.string() + "-wal", ec);
+            std::filesystem::remove(db_path.string() + "-shm", ec);
+            std::cerr << "Warning: corrupted ml.db backed up to " << backup.string()
+                      << "; recreating clean database.\n";
+            if (sqlite3_open_v2(db_path.string().c_str(), &impl_->db,
+                                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+                                nullptr) != SQLITE_OK) {
+                return res;
+            }
+            auto r2 = exec_ml_sql(impl_->db,
+                                  "PRAGMA busy_timeout = 15000;"
+                                  "PRAGMA journal_mode = WAL;"
+                                  "PRAGMA synchronous = NORMAL;");
+            if (!r2) return r2;
+            return exec_ml_sql(impl_->db, kMlSchemaSql);
+        }
+        return res;
+    }
+    return core::ok();
 }
 
 MetricStore& RunManager::metrics() {
@@ -297,7 +355,7 @@ core::Result<RunRecord> RunManager::start_run(agent::WorkspaceAgent& agent,
     rec.params_json = std::move(params_json);
     rec.env_json = detect_env_json(agent);
     rec.hardware_json = detect_hardware_json();
-    rec.git_json = "{}";
+    rec.git_json = detect_git_json(impl_->project_root);
     rec.started_at_ms = now_ms();
 
     Stmt st;
@@ -509,9 +567,11 @@ core::Result<std::vector<RunRecord>> RunManager::list_runs(
     Stmt st;
     const char* sql =
         experiment.empty()
-            ? "SELECT run_id, experiment, name, status, command, exit_code, started_at_ms, finished_at_ms, params_json "
+            ? "SELECT run_id, experiment, name, status, command, exit_code, started_at_ms, "
+              "finished_at_ms, params_json, code_snapshot, final_seal, stdout_hash, stderr_hash "
               "FROM ml_runs ORDER BY started_at_ms DESC LIMIT ?1;"
-            : "SELECT run_id, experiment, name, status, command, exit_code, started_at_ms, finished_at_ms, params_json "
+            : "SELECT run_id, experiment, name, status, command, exit_code, started_at_ms, "
+              "finished_at_ms, params_json, code_snapshot, final_seal, stdout_hash, stderr_hash "
               "FROM ml_runs WHERE experiment = ?2 ORDER BY started_at_ms DESC LIMIT ?1;";
     if (sqlite3_prepare_v2(impl_->db, sql, -1, &st.s, nullptr) != SQLITE_OK) {
         return core::make_error(core::ErrorCode::DatabaseError, sqlite3_errmsg(impl_->db));
@@ -531,6 +591,10 @@ core::Result<std::vector<RunRecord>> RunManager::list_runs(
         r.started_at_ms = sqlite3_column_int64(st.s, 6);
         r.finished_at_ms = sqlite3_column_int64(st.s, 7);
         r.params_json = col_s(st.s, 8);
+        r.code_snapshot = col_h(st.s, 9);
+        r.final_seal = col_h(st.s, 10);
+        r.stdout_hash = col_h(st.s, 11);
+        r.stderr_hash = col_h(st.s, 12);
         out.push_back(std::move(r));
     }
     return out;
@@ -550,14 +614,22 @@ core::Result<std::vector<CheckpointRecord>> RunManager::list_checkpoints(std::st
 
     std::vector<CheckpointRecord> out;
     while (sqlite3_step(st.s) == SQLITE_ROW) {
-        auto h = core::Blake3Hash::parse(col_s(st.s, 3));
-        if (!h) continue;
+        const std::string raw_hash = col_s(st.s, 3);
         CheckpointRecord cp;
+        if (raw_hash.rfind("sha256:", 0) == 0) {
+            cp.hash_algo = "sha256";
+            cp.hash_hex = raw_hash.substr(7);
+        } else {
+            auto h = core::Blake3Hash::parse(raw_hash);
+            if (!h) continue;
+            cp.hash = h.value();
+            cp.hash_algo = "blake3";
+            cp.hash_hex = cp.hash.hex();
+        }
         cp.id = col_s(st.s, 0);
         cp.run_id = std::string(run_id);
         cp.step = sqlite3_column_int64(st.s, 1);
         cp.path = col_s(st.s, 2);
-        cp.hash = h.value();
         cp.format = parse_format(col_s(st.s, 4));
         cp.size_bytes = static_cast<std::uint64_t>(sqlite3_column_int64(st.s, 5));
         cp.pinned = sqlite3_column_int(st.s, 6) != 0;
@@ -703,10 +775,13 @@ core::Result<RunRecord> execute_ml_run(agent::WorkspaceAgent& agent,
                                        RunManager& runs,
                                        const std::vector<std::string>& command_args,
                                        std::string experiment,
-                                       std::string name) {
+                                       std::string name,
+                                       std::filesystem::path working_dir) {
     if (command_args.empty()) {
         return core::make_error(core::ErrorCode::InvalidArgument, "No command provided");
     }
+    const std::filesystem::path effective_cwd =
+        working_dir.empty() ? agent.project_root() : working_dir;
 
     std::string full_cmd;
     for (std::size_t i = 0; i < command_args.size(); ++i) {
@@ -761,7 +836,7 @@ core::Result<RunRecord> execute_ml_run(agent::WorkspaceAgent& agent,
         si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
 
         PROCESS_INFORMATION pi{};
-        const std::wstring cwd_w = utf8_to_wide(agent.project_root().string());
+        const std::wstring cwd_w = utf8_to_wide(effective_cwd.string());
         if (CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE, 0, nullptr,
                            cwd_w.c_str(), &si, &pi)) {
             spawned = true;
@@ -806,7 +881,7 @@ core::Result<RunRecord> execute_ml_run(agent::WorkspaceAgent& agent,
             ::dup2(pipefd[1], STDOUT_FILENO);
             ::dup2(pipefd[1], STDERR_FILENO);
             ::close(pipefd[1]);
-            if (::chdir(agent.project_root().c_str()) != 0) {
+            if (::chdir(effective_cwd.c_str()) != 0) {
                 _exit(127);
             }
             ::setenv("ZWIRL_RUN_ID", run.run_id.c_str(), 1);

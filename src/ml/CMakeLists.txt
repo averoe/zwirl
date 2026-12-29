@@ -36,5 +36,5 @@ target_link_libraries(zwirl_ml
 )
 
 if (WIN32)
-    target_link_libraries(zwirl_ml PRIVATE ws2_32)
+    target_link_libraries(zwirl_ml PRIVATE ws2_32 winhttp)
 endif()

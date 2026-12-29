@@ -255,10 +255,44 @@ core::Result<void> ModelRegistry::set_user_role(const std::string& username,
                                                 const std::string& actor) {
     const std::string norm_user = normalize_identity(username);
     const std::string norm_role = normalize_identity(role);
+    const std::string norm_actor = normalize_identity(actor);
     if (norm_user.empty() ||
         (norm_role != "viewer" && norm_role != "developer" && norm_role != "maintainer" &&
          norm_role != "admin")) {
         return core::make_error(core::ErrorCode::InvalidArgument, "Invalid username or role");
+    }
+    if (norm_actor != "system") {
+        // Bootstrap admin if table is empty; otherwise require actor to already be an admin.
+        int user_count = 0;
+        sqlite3_stmt* cstmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT COUNT(*) FROM ml_registry_users;", -1, &cstmt, nullptr) ==
+            SQLITE_OK) {
+            if (sqlite3_step(cstmt) == SQLITE_ROW) {
+                user_count = sqlite3_column_int(cstmt, 0);
+            }
+            sqlite3_finalize(cstmt);
+        }
+        if (user_count == 0) {
+            if (norm_actor == "admin") {
+                sqlite3_stmt* bstmt = nullptr;
+                if (sqlite3_prepare_v2(
+                        db_, "INSERT OR IGNORE INTO ml_registry_users (username, role) VALUES ('admin', 'admin');",
+                        -1, &bstmt, nullptr) == SQLITE_OK) {
+                    sqlite3_step(bstmt);
+                    sqlite3_finalize(bstmt);
+                }
+            } else if (norm_role != "admin" || norm_user != norm_actor) {
+                return core::make_error(core::ErrorCode::PermissionDenied,
+                                        "Bootstrap admin first before assigning roles");
+            }
+        } else {
+            auto a_role = get_user_role(norm_actor);
+            if (!a_role.ok() || a_role.value() != "admin") {
+                append_audit(actor, "set_user_role_denied", norm_user, norm_role);
+                return core::make_error(core::ErrorCode::PermissionDenied,
+                                        "Only an existing admin can assign roles");
+            }
+        }
     }
     sqlite3_stmt* stmt = nullptr;
     const char* up =

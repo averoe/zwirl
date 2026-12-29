@@ -35,9 +35,23 @@ public:
     [[nodiscard]] static core::Result<core::Blake3Hash> put_chunked(
         ObjectStore& store, std::span<const std::byte> data, const ChunkConfig& cfg = {});
 
+    /// Streams `file_path` in bounded memory (<4 MB), storing FastCDC chunks + ChunkManifest.
+    [[nodiscard]] static core::Result<core::Blake3Hash> put_file_chunked(
+        ObjectStore& store, const std::filesystem::path& file_path, const ChunkConfig& cfg = {});
+
     /// Reassembles a ChunkManifest from `store` and verifies every chunk's BLAKE3 hash.
     [[nodiscard]] static core::Result<std::vector<std::byte>> get_chunked(
         const ObjectStore& store, const core::Blake3Hash& manifest_hash);
+
+    /// Streams a ChunkManifest (or raw object if not a manifest) directly to `dest_path`.
+    [[nodiscard]] static core::Result<void> extract_to_file(
+        const ObjectStore& store,
+        const core::Blake3Hash& hash,
+        const std::filesystem::path& dest_path);
+
+    /// If `bytes` is a valid ChunkManifest, appends all chunk hashes to `out_hashes` and returns true.
+    [[nodiscard]] static bool collect_manifest_chunks(
+        std::span<const std::byte> bytes, std::vector<core::Blake3Hash>& out_hashes);
 };
 
 }  // namespace zwirl::store

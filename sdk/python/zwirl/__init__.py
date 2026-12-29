@@ -163,8 +163,16 @@ def _write_metric_segment(zwirl_dir: Path, run_id: str, name: str, step: int, va
         with _LOCK:
             fh = _SEG_HANDLES.get(fast_key)  # type: ignore[arg-type]
             if fh is not None and not fh.closed:
-                fh.write(rec)
-                return
+                # K11: detect if segment file was removed while handle was cached
+                try:
+                    if fh.name and Path(fh.name).exists():
+                        fh.write(rec)
+                        return
+                    fh.close()
+                except Exception:
+                    pass
+                del _SEG_HANDLES[fast_key]  # type: ignore[arg-type]
+                _CREATED_DIRS.discard(zwirl_dir / "metrics" / run_id)
     _validate_safe_name(run_id, "run_id")
     safe_name = _encode_series_filename(name)
     seg_dir = zwirl_dir / "metrics" / run_id
@@ -265,6 +273,33 @@ def init(
         _CREATED_DIRS.clear()
         _ACTIVE_ZWIRL_DIR = zdir
         _ACTIVE_RUN_ID = rid
+        # K8: Resume step counters from existing metrics/checkpoints on disk for this run_id
+        max_metric_step = -1
+        metrics_run_dir = zdir / "metrics" / rid
+        if metrics_run_dir.is_dir():
+            for seg in metrics_run_dir.glob("*.seg"):
+                try:
+                    sz = seg.stat().st_size
+                    if sz >= 28:
+                        with open(seg, "rb") as sf:
+                            sf.seek((sz // 28 - 1) * 28)
+                            st_val = struct.unpack("<q", sf.read(8))[0]
+                            if st_val > max_metric_step:
+                                max_metric_step = st_val
+                except Exception:
+                    pass
+        if max_metric_step >= 0:
+            _RUN_STEPS[rid] = max(max_metric_step + 1, _RUN_STEPS.get(rid, 0))
+        ckpt_run_dir = zdir / "checkpoints" / rid
+        if ckpt_run_dir.is_dir():
+            try:
+                latest_f = ckpt_run_dir / "latest.json"
+                if latest_f.is_file():
+                    st_ckpt = int(json.loads(latest_f.read_text(encoding="utf-8")).get("step", -1))
+                    if st_ckpt >= 0:
+                        _SAVE_STEPS[rid] = max(st_ckpt + 1, _SAVE_STEPS.get(rid, 0))
+            except Exception:
+                pass
         if mirror:
             budget_bytes = _parse_size_bytes(budget)
             _MIRROR_CONFIG = {"zdir": zdir, "mirror": Path(mirror), "budget_bytes": budget_bytes}
@@ -385,10 +420,10 @@ def _validate_checkpoint_file(file_path: Path) -> None:
 
 def _register_checkpoint_db(zdir: Path, rid: str, step: int, dest: Path, fmt: str = "generic") -> None:
     raw = dest.read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
     conn = _open_ml_db(zdir)
     try:
-        ckpt_id = f"ckpt-{rid}-{step}-{digest[:8]}"
+        ckpt_id = f"ckpt-{rid}-{step}-{digest[7:15]}"
         conn.execute(
             "INSERT OR REPLACE INTO ml_checkpoints (id, run_id, step, path, hash, format, size_bytes, pinned, metric_value) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0.0)",
@@ -426,7 +461,7 @@ def _json_sanitize(obj: Any) -> Any:
     return obj
 
 
-def _prune_checkpoints(ckpt_dir: Path, keep_last: Optional[int]) -> None:
+def _prune_checkpoints(zdir: Path, rid: str, ckpt_dir: Path, keep_last: Optional[int]) -> None:
     if keep_last is None or keep_last <= 0:
         return
     files = sorted(
@@ -434,11 +469,21 @@ def _prune_checkpoints(ckpt_dir: Path, keep_last: Optional[int]) -> None:
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
+    removed_paths: List[str] = []
     for old in files[keep_last:]:
         try:
             old.unlink()
+            removed_paths.append(str(old))
         except OSError:
             pass
+    if removed_paths:
+        conn = _open_ml_db(zdir)
+        try:
+            for pstr in removed_paths:
+                conn.execute("DELETE FROM ml_checkpoints WHERE run_id=? AND path=?", (rid, pstr))
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def save_state(
@@ -524,7 +569,7 @@ def save_state(
         _register_checkpoint_db(zdir, rid, actual_step, pt_dest, fmt="pytorch_zip")
         latest_bytes = json.dumps({"step": actual_step, "path": str(pt_dest), "format": "pt"}).encode("utf-8")
         _atomic_write_bytes(ckpt_dir / "latest.json", latest_bytes)
-        _prune_checkpoints(ckpt_dir, keep_last)
+        _prune_checkpoints(zdir, rid, ckpt_dir, keep_last)
         return pt_dest
 
     payload = _json_sanitize({
@@ -542,7 +587,7 @@ def save_state(
     _register_checkpoint_db(zdir, rid, actual_step, dest, fmt="generic")
     latest_bytes = json.dumps({"step": actual_step, "path": str(dest), "format": "json"}).encode("utf-8")
     _atomic_write_bytes(ckpt_dir / "latest.json", latest_bytes)
-    _prune_checkpoints(ckpt_dir, keep_last)
+    _prune_checkpoints(zdir, rid, ckpt_dir, keep_last)
     return dest
 
 
@@ -1170,3 +1215,216 @@ def load_ipython_extension(ipython: Any) -> None:
     from zwirl.notebook import load_ipython_extension as _load_nb
 
     _load_nb(ipython)
+
+
+def search_runs(
+    query: str = "",
+    experiment: str = "",
+    sort_by: str = "started_at_ms",
+    descending: bool = True,
+    limit: int = 200,
+    as_dataframe: bool = False,
+) -> Any:
+    """Searches and filters recorded runs in ml.db (M-2). Returns list[dict] or pandas.DataFrame."""
+    zdir = _ACTIVE_ZWIRL_DIR or _default_zwirl_dir()
+    db_path = zdir / "ml.db"
+    if not db_path.exists():
+        return []
+    conn = sqlite3.connect(str(db_path), timeout=15.0)
+    conn.row_factory = sqlite3.Row
+    sql = "SELECT * FROM ml_runs"
+    params: List[Any] = []
+    if experiment:
+        sql += " WHERE experiment = ?"
+        params.append(experiment)
+    sql += " LIMIT ?;"
+    params.append(int(limit))
+    rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+    conn.close()
+
+    for r in rows:
+        try:
+            r["params"] = json.loads(r.get("params_json") or "{}")
+        except Exception:
+            r["params"] = {}
+
+    q = query.strip()
+    if q:
+        import re
+
+        ops = [">=", "<=", "!=", "=", ">", "<"]
+        preds = [p.strip() for p in re.split(r"\s+and\s+", q, flags=re.IGNORECASE) if p.strip()]
+        filtered: List[Dict[str, Any]] = []
+        for r in rows:
+            ok = True
+            for pred in preds:
+                matched_op = next((o for o in ops if o in pred), None)
+                if not matched_op:
+                    raise ValueError(f"Invalid query predicate: '{pred}'")
+                lhs, rhs = [x.strip().strip("\"'") for x in pred.split(matched_op, 1)]
+                val = r.get(lhs)
+                if val is None and lhs.startswith("params."):
+                    val = r["params"].get(lhs[7:])
+                if val is None:
+                    ok = False
+                    break
+                try:
+                    dv, dr = float(val), float(rhs)
+                    if matched_op == "=":
+                        ok = abs(dv - dr) < 1e-12
+                    elif matched_op == "!=":
+                        ok = abs(dv - dr) >= 1e-12
+                    elif matched_op == ">":
+                        ok = dv > dr
+                    elif matched_op == "<":
+                        ok = dv < dr
+                    elif matched_op == ">=":
+                        ok = dv >= dr
+                    elif matched_op == "<=":
+                        ok = dv <= dr
+                except Exception:
+                    sv = str(val)
+                    if matched_op == "=":
+                        ok = sv == rhs
+                    elif matched_op == "!=":
+                        ok = sv != rhs
+                    else:
+                        ok = False
+                if not ok:
+                    break
+            if ok:
+                filtered.append(r)
+        rows = filtered
+
+    if sort_by:
+        rows.sort(key=lambda r: (r.get(sort_by) is None, r.get(sort_by) or 0), reverse=descending)
+
+    if as_dataframe:
+        import pandas as pd  # type: ignore
+
+        return pd.DataFrame(rows)
+    return rows
+
+
+def xgboost_callback() -> Any:
+    """Returns an XGBoost TrainingCallback that logs evaluation metrics to Zwirl (M-1)."""
+    try:
+        import xgboost as xgb  # type: ignore
+
+        base_cls = xgb.callback.TrainingCallback
+    except Exception:
+        base_cls = object
+
+    class _ZwirlXGBCallback(base_cls):  # type: ignore
+        def after_iteration(self, model: Any, epoch: int, evals_log: Dict[str, Any]) -> bool:
+            flat: Dict[str, float] = {}
+            for ds_name, metrics in evals_log.items():
+                for m_name, vals in metrics.items():
+                    if vals:
+                        v = vals[-1]
+                        flat[f"{ds_name}/{m_name}"] = float(v[0] if isinstance(v, (tuple, list)) else v)
+            if flat:
+                log(flat, step=epoch)
+            return False
+
+    return _ZwirlXGBCallback()
+
+
+def lightgbm_callback() -> Any:
+    """Returns a LightGBM callback function that logs evaluation metrics to Zwirl (M-1)."""
+    def _callback(env: Any) -> None:
+        flat: Dict[str, float] = {}
+        for item in getattr(env, "evaluation_result_list", []) or []:
+            if len(item) >= 3:
+                flat[f"{item[0]}/{item[1]}"] = float(item[2])
+        if flat:
+            log(flat, step=getattr(env, "iteration", None))
+
+    return _callback
+
+
+def save_training_state(
+    model: Any,
+    optimizer: Any = None,
+    scheduler: Any = None,
+    scaler: Any = None,
+    epoch: int = 0,
+    step: Optional[int] = None,
+    sampler_pos: int = 0,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Path:
+    """Saves full training state (model, optimizer, scheduler, scaler, epoch, sampler, RNG) atomically (RP5, RP6)."""
+    payload: Dict[str, Any] = {
+        "model": model.state_dict() if hasattr(model, "state_dict") else model,
+        "epoch": epoch,
+        "sampler_pos": sampler_pos,
+        "rng": _capture_rng_state(),
+    }
+    if optimizer is not None and hasattr(optimizer, "state_dict"):
+        payload["optimizer"] = optimizer.state_dict()
+    if scheduler is not None and hasattr(scheduler, "state_dict"):
+        payload["scheduler"] = scheduler.state_dict()
+    if scaler is not None and hasattr(scaler, "state_dict"):
+        payload["scaler"] = scaler.state_dict()
+    if extra:
+        payload["extra"] = extra
+    return save_state(payload, step=step)
+
+
+def restore_training_state(
+    model: Any,
+    optimizer: Any = None,
+    scheduler: Any = None,
+    scaler: Any = None,
+    step: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Restores full training state saved by save_training_state (RP5, RP6)."""
+    _ = step
+    data = resume()
+    if not isinstance(data, dict):
+        return None
+    state = data.get("state", data)
+    if not isinstance(state, dict):
+        return None
+    if hasattr(model, "load_state_dict") and "model" in state:
+        model.load_state_dict(state["model"])
+    if optimizer is not None and hasattr(optimizer, "load_state_dict") and "optimizer" in state:
+        optimizer.load_state_dict(state["optimizer"])
+    if scheduler is not None and hasattr(scheduler, "load_state_dict") and "scheduler" in state:
+        scheduler.load_state_dict(state["scheduler"])
+    if scaler is not None and hasattr(scaler, "load_state_dict") and "scaler" in state:
+        scaler.load_state_dict(state["scaler"])
+    if "rng" in state and isinstance(state["rng"], dict):
+        _restore_rng_state(state["rng"])
+    return state
+
+
+def serve_model(
+    model_path: Union[str, Path],
+    predict_fn: Any,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+) -> Any:
+    """Starts a minimal local HTTP JSON prediction server for a model artifact (M-7)."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            req = json.loads(raw.decode("utf-8"))
+            res = predict_fn(req.get("inputs", req))
+            body = json.dumps({"predictions": res}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    _ = Path(model_path)
+    server = HTTPServer((host, port), _Handler)
+    return server
+

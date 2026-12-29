@@ -1,3 +1,5 @@
+#include "zwirl/core/repo_lock.hpp"
+#include "zwirl/store/chunker.hpp"
 #include "zwirl/agent/ipc.hpp"
 #include "zwirl/agent/workspace_agent.hpp"
 #include "zwirl/capture/hooks.hpp"
@@ -101,7 +103,7 @@ std::string handle_ml_ipc(zwirl::agent::WorkspaceAgent& agent,
 
 int main(int argc, char** argv) {
     CLI::App app{"Zwirl — local-first ML experiment versioning, checkpointing, and reconstruction"};
-    app.set_version_flag("-V,--version", "0.2.2");
+    app.set_version_flag("-V,--version", "0.2.3");
 
     bool json_output = false;
     app.add_flag("--json", json_output, "Emit machine-readable JSON output");
@@ -158,9 +160,11 @@ int main(int argc, char** argv) {
     auto* run_cmd = app.add_subcommand("run", "Execute and record an ML training/eval command");
     std::string run_exp = "default";
     std::string run_name;
+    std::string run_data;
     std::vector<std::string> run_args;
     run_cmd->add_option("--exp", run_exp, "Experiment name")->default_val("default");
     run_cmd->add_option("--name", run_name, "Optional run name");
+    run_cmd->add_option("--data", run_data, "Optional dataset path to fingerprint and link");
     run_cmd->add_option("command", run_args, "Command and arguments to run")->required();
 
     auto* runs_cmd = app.add_subcommand("runs", "List recorded ML runs");
@@ -186,9 +190,48 @@ int main(int argc, char** argv) {
     std::string rec_target;
     bool rec_view = true;
     bool rec_resume = false;
+    bool rec_env = false;
     reconstruct_cmd->add_option("state", rec_target, "Run ID or snapshot hash")->required();
     reconstruct_cmd->add_flag("--view", rec_view, "Inspect state without executing code");
     reconstruct_cmd->add_flag("--resume", rec_resume, "Restore code and environment to resume");
+    reconstruct_cmd->add_flag("--env", rec_env, "Create isolated Python venv and install recorded dependencies");
+
+    auto* reproduce_cmd =
+        app.add_subcommand("reproduce", "Restore, rerun, and verify metrics against a previous run");
+    std::string repro_target;
+    std::uint64_t repro_steps = 0;
+    double repro_tol = 1e-4;
+    reproduce_cmd->add_option("run_id", repro_target, "Run ID or snapshot")->required();
+    reproduce_cmd->add_option("--steps", repro_steps, "Optional step limit (sets ZWIRL_REPRO_STEPS)")->default_val(0);
+    reproduce_cmd->add_option("--tolerance", repro_tol, "Allowed metric delta tolerance")->default_val(1e-4);
+
+    auto* diff_cmd = app.add_subcommand("diff", "Compare code, env, data, hardware, params, and metrics of two runs");
+    std::string diff_a, diff_b;
+    diff_cmd->add_option("run_a", diff_a, "First run ID")->required();
+    diff_cmd->add_option("run_b", diff_b, "Second run ID")->required();
+    diff_cmd->add_flag("--json", json_output, "Output JSON");
+
+    auto* trace_cmd = app.add_subcommand("trace", "Trace upstream and downstream lineage for a file, artifact, or run");
+    std::string trace_target;
+    bool trace_up = false;
+    bool trace_down = false;
+    trace_cmd->add_option("target", trace_target, "File path, artifact name[:vN], or run ID")->required();
+    trace_cmd->add_flag("--up", trace_up, "Show upstream inputs");
+    trace_cmd->add_flag("--down", trace_down, "Show downstream outputs");
+    trace_cmd->add_flag("--json", json_output, "Output JSON");
+
+    auto* export_cmd = app.add_subcommand("export", "Export a portable run bundle with checksum manifest");
+    std::string exp_run_id, exp_out;
+    export_cmd->add_option("run_id", exp_run_id, "Run ID")->required();
+    export_cmd->add_option("-o,--output", exp_out, "Output JSON bundle path");
+
+    auto* import_bundle_cmd = app.add_subcommand("import-bundle", "Verify and import a portable run bundle");
+    std::string imp_bundle_path;
+    import_bundle_cmd->add_option("bundle", imp_bundle_path, "Bundle path")->required();
+
+    auto* pipeline_cmd = app.add_subcommand("pipeline-run", "Run declarative stages from zwirl_pipeline.json, skipping unchanged stages");
+    std::string pipe_file = "zwirl_pipeline.json";
+    pipeline_cmd->add_option("--file", pipe_file, "Pipeline JSON file")->default_val("zwirl_pipeline.json");
 
     auto* gate_cmd = app.add_subcommand("gate", "CI regression gate comparing candidate vs baseline");
     std::string gate_metric;
@@ -216,12 +259,19 @@ int main(int argc, char** argv) {
     std::string report_sort;
     std::string report_group_by;
     std::string report_seed_metric;
+    std::vector<std::string> report_computed;
     report_cmd->add_option("--format", report_format, "html | csv | md | latex")->default_val("html");
     report_cmd->add_option("-o,--output", report_out, "Output file path");
     report_cmd->add_option("--query", report_query, "Filter query (e.g. status=finished)");
     report_cmd->add_option("--sort", report_sort, "Sort column");
     report_cmd->add_option("--group-by", report_group_by, "Group runs by param for seed statistics");
     report_cmd->add_option("--seed-metric", report_seed_metric, "Metric column for seed statistics");
+    report_cmd->add_option("--computed", report_computed, "Computed column 'name=expr'");
+
+    auto* table_ext_cmd = app.add_subcommand("table-external", "Add an external baseline row to the results table");
+    std::string text_name, text_cells_json;
+    table_ext_cmd->add_option("--name", text_name, "Baseline name")->required();
+    table_ext_cmd->add_option("--cells", text_cells_json, "JSON object of column->value")->required();
 
     auto* table_set_cmd = app.add_subcommand("table-set", "Set a manual/note cell on a run");
     std::string tset_run, tset_col, tset_val, tset_note;
@@ -384,10 +434,24 @@ int main(int argc, char** argv) {
     auto* audit_verify_cmd = app.add_subcommand("audit-verify", "Verify model registry audit hash chain");
 
     auto* gc_cmd = app.add_subcommand("gc", "Garbage-collect unreferenced objects in the local store");
+    bool gc_dry_run = false;
+    gc_cmd->add_flag("--dry-run", gc_dry_run, "Report unreferenced objects without deleting them");
+
+    auto* conflicts_cmd = app.add_subcommand("conflicts", "List unresolved sync/merge conflicts");
+    auto* resolve_cmd = app.add_subcommand("resolve", "Resolve a sync/merge conflict");
+    std::string res_target;
+    bool res_ours = false, res_theirs = false, res_manual = false;
+    resolve_cmd->add_option("target", res_target, "Conflict ID or file path")->required();
+    resolve_cmd->add_flag("--ours", res_ours, "Accept our version");
+    resolve_cmd->add_flag("--theirs", res_theirs, "Accept their version");
+    resolve_cmd->add_flag("--manual", res_manual, "Mark manually edited file as resolved");
+
+    auto* merge_abort_cmd = app.add_subcommand("merge-abort", "Abort in-progress merge and restore pre-merge state");
 
     app.require_subcommand(1);
     CLI11_PARSE(app, argc, argv);
 
+    const std::filesystem::path caller_cwd = std::filesystem::current_path();
     std::filesystem::path root = std::filesystem::absolute(path_arg);
     if (!*init_cmd && path_arg == ".") {
         std::filesystem::path probe = root;
@@ -437,8 +501,13 @@ int main(int argc, char** argv) {
     zwirl::agent::WorkspaceAgent agent(root);
     auto open_res = agent.open();
     if (!open_res) {
-        std::cerr << "Error: not a Zwirl project; run `zwirl init` ("
-                  << open_res.error().message << ")\n";
+        std::error_code oec;
+        if (!std::filesystem::exists(root / ".zwirl" / "config.toml", oec)) {
+            std::cerr << "Error: not a Zwirl project; run `zwirl init` ("
+                      << open_res.error().message << ")\n";
+        } else {
+            std::cerr << "Error: failed to open Zwirl project: " << open_res.error().message << "\n";
+        }
         return 1;
     }
 
@@ -471,6 +540,14 @@ int main(int argc, char** argv) {
                       << "Workspace:     " << st.workspace_name << "\n"
                       << "Tracked files: " << st.tracked_files << "\n"
                       << "Recent runs:   " << (recent_runs ? recent_runs.value().size() : 0) << "\n";
+            std::error_code sec;
+            if (std::filesystem::exists(root / ".zwirl" / "restore_journal.json", sec)) {
+                std::cout << "Warning: interrupted restore detected; run `zwirl load` or `zwirl health`\n";
+            }
+            if (auto confs = agent.db().list_conflicts("open"); confs && !confs.value().empty()) {
+                std::cout << "Warning: " << confs.value().size()
+                          << " unresolved conflict(s); run `zwirl conflicts` or `zwirl resolve`\n";
+            }
         }
         return 0;
     }
@@ -608,12 +685,35 @@ int main(int argc, char** argv) {
     }
 
     if (*run_cmd) {
-        auto res = zwirl::ml::execute_ml_run(agent, runs, run_args, run_exp, run_name);
+        auto res = zwirl::ml::execute_ml_run(agent, runs, run_args, run_exp, run_name, caller_cwd);
         if (!res) {
             std::cerr << "Error: " << res.error().message << "\n";
             return 1;
         }
-        const auto& r = res.value();
+        auto r = res.value();
+        if (!run_data.empty()) {
+            const std::filesystem::path dp =
+                std::filesystem::path(run_data).is_absolute()
+                    ? std::filesystem::path(run_data)
+                    : (caller_cwd / run_data);
+            zwirl::ml::ArtifactStore arts;
+            if (auto ao = arts.open(root / ".zwirl"); ao) {
+                const std::string ds_name = dp.filename().string().empty() ? "dataset" : dp.filename().string();
+                auto lr = arts.log_artifact(r.run_id, ds_name, dp, "dataset");
+                if (lr) {
+                    (void)arts.use_artifact(r.run_id, ds_name + ":v" + std::to_string(lr.value().version));
+                    nlohmann::json pj = nlohmann::json::parse(r.params_json, nullptr, false);
+                    if (!pj.is_object()) pj = nlohmann::json::object();
+                    pj["data_hash"] = lr.value().content_hash;
+                    pj["dataset_name"] = lr.value().name;
+                    pj["dataset_version"] = lr.value().version;
+                    (void)runs.set_run_params(r.run_id, pj.dump());
+                } else {
+                    std::cerr << "Warning: failed to log --data '" << run_data
+                              << "': " << lr.error().message << "\n";
+                }
+            }
+        }
         if (json_output) {
             std::cout << nlohmann::json{
                 {"run_id", r.run_id},
@@ -798,6 +898,30 @@ int main(int argc, char** argv) {
                     std::cout << "  diff: " << d << "\n";
                 }
             }
+            if (rec_env) {
+                const auto venv_dir = rep.workspace_dir / ".venv";
+                std::cout << "Creating isolated environment at " << venv_dir.string() << "...\n";
+                const std::string mk_cmd = "python -m venv \"" + venv_dir.string() + "\"";
+                if (std::system(mk_cmd.c_str()) != 0) {
+                    std::cerr << "Error: failed to create Python venv\n";
+                    return 1;
+                }
+                const auto req_file = rep.workspace_dir / "requirements.txt";
+                if (std::filesystem::exists(req_file)) {
+#ifdef _WIN32
+                    const auto pip_exe = venv_dir / "Scripts" / "pip.exe";
+#else
+                    const auto pip_exe = venv_dir / "bin" / "pip";
+#endif
+                    const std::string inst_cmd =
+                        "\"" + pip_exe.string() + "\" install -r \"" + req_file.string() + "\"";
+                    if (std::system(inst_cmd.c_str()) != 0) {
+                        std::cerr << "Warning: some packages in requirements.txt failed to install\n";
+                        return 1;
+                    }
+                }
+                std::cout << "Environment ready: " << venv_dir.string() << "\n";
+            }
             return 0;
         }
         auto view_res = zwirl::ml::ReconstructEngine::inspect_state(runs, zwirl_dir, rec_target);
@@ -812,6 +936,328 @@ int main(int argc, char** argv) {
             std::cout << "  " << s.name << ": last=" << s.last_val << " (n=" << s.count << ")\n";
         }
         std::cout << "Checkpoints: " << v.checkpoints.size() << "\n";
+        return 0;
+    }
+
+    if (*reproduce_cmd) {
+        const auto zwirl_dir = root / ".zwirl";
+        auto rep_res = zwirl::ml::ReconstructEngine::resume_state(
+            runs, root, zwirl_dir, repro_target);
+        if (!rep_res) {
+            std::cerr << "Error: " << rep_res.error().message << "\n";
+            return 1;
+        }
+        auto orig_res = runs.get_run(rep_res.value().run_id);
+        if (!orig_res || !orig_res.value().has_value()) {
+            std::cerr << "Error: original run not found\n";
+            return 1;
+        }
+        const auto& orig = *orig_res.value();
+        if (orig.command.empty()) {
+            std::cerr << "Error: run has no recorded command\n";
+            return 1;
+        }
+        if (repro_steps > 0) {
+#ifdef _WIN32
+            _putenv_s("ZWIRL_REPRO_STEPS", std::to_string(repro_steps).c_str());
+#else
+            setenv("ZWIRL_REPRO_STEPS", std::to_string(repro_steps).c_str(), 1);
+#endif
+        }
+        std::vector<std::string> cmd_parts;
+        std::istringstream iss(orig.command);
+        std::string tok;
+        while (iss >> tok) cmd_parts.push_back(tok);
+        auto rerun_res = zwirl::ml::execute_ml_run(
+            agent, runs, cmd_parts, orig.experiment, orig.name + "-repro", rep_res.value().workspace_dir);
+        if (!rerun_res) {
+            std::cerr << "Error: " << rerun_res.error().message << "\n";
+            return 1;
+        }
+        auto orig_series = runs.metrics().list_series(orig.run_id);
+        auto new_series = runs.metrics().list_series(rerun_res.value().run_id);
+        bool within_tol = (rerun_res.value().exit_code == orig.exit_code);
+        if (orig_series && new_series) {
+            for (const auto& os : orig_series.value()) {
+                for (const auto& ns : new_series.value()) {
+                    if (os.name == ns.name) {
+                        const double delta = std::abs(ns.last_val - os.last_val);
+                        std::cout << "  " << os.name << ": orig=" << os.last_val
+                                  << " rerun=" << ns.last_val << " delta=" << delta << "\n";
+                        if (delta > repro_tol || !std::isfinite(delta)) within_tol = false;
+                    }
+                }
+            }
+        }
+        std::cout << (within_tol ? "Reproduce PASS" : "Reproduce FAIL")
+                  << " (tolerance=" << repro_tol << ")\n";
+        return within_tol ? 0 : 1;
+    }
+
+    if (*diff_cmd) {
+        auto ra = runs.get_run(diff_a);
+        auto rb = runs.get_run(diff_b);
+        if (!ra || !ra.value().has_value() || !rb || !rb.value().has_value()) {
+            std::cerr << "Error: one or both runs not found\n";
+            return 1;
+        }
+        const auto& a = *ra.value();
+        const auto& b = *rb.value();
+        auto sa = runs.metrics().list_series(a.run_id);
+        auto sb = runs.metrics().list_series(b.run_id);
+        if (json_output) {
+            nlohmann::json mj = nlohmann::json::object();
+            if (sa) {
+                for (const auto& s : sa.value()) mj[s.name]["a"] = s.last_val;
+            }
+            if (sb) {
+                for (const auto& s : sb.value()) mj[s.name]["b"] = s.last_val;
+            }
+            std::cout << nlohmann::json{
+                {"run_a", a.run_id},
+                {"run_b", b.run_id},
+                {"code_changed", a.code_snapshot != b.code_snapshot},
+                {"env_changed", a.env_json != b.env_json},
+                {"hardware_changed", a.hardware_json != b.hardware_json},
+                {"params_changed", a.params_json != b.params_json},
+                {"metrics", mj},
+            }.dump(2) << "\n";
+        } else {
+            std::cout << "Diff " << a.run_id << " vs " << b.run_id << "\n"
+                      << "  code_snapshot: " << (a.code_snapshot == b.code_snapshot ? "same" : "changed") << "\n"
+                      << "  env:           " << (a.env_json == b.env_json ? "same" : "changed") << "\n"
+                      << "  hardware:      " << (a.hardware_json == b.hardware_json ? "same" : "changed") << "\n"
+                      << "  params:        " << (a.params_json == b.params_json ? "same" : "changed") << "\n";
+        }
+        return 0;
+    }
+
+    if (*trace_cmd) {
+        zwirl::ml::ArtifactStore arts;
+        if (auto ao = arts.open(root / ".zwirl"); !ao) {
+            std::cerr << "Error: " << ao.error().message << "\n";
+            return 1;
+        }
+        const bool show_up = trace_up || (!trace_up && !trace_down);
+        const bool show_down = trace_down || (!trace_up && !trace_down);
+        nlohmann::json out = {{"target", trace_target}, {"matches", nlohmann::json::array()}};
+
+        std::string file_sha256;
+        std::string file_blake3;
+        const std::filesystem::path tp =
+            std::filesystem::path(trace_target).is_absolute()
+                ? std::filesystem::path(trace_target)
+                : (caller_cwd / trace_target);
+        if (std::filesystem::is_regular_file(tp)) {
+            auto sh = zwirl::core::sha256_file_hex(tp);
+            if (sh) file_sha256 = sh.value();
+            auto bh = zwirl::core::Blake3Hash::from_file(tp);
+            if (bh) file_blake3 = bh.value().hex();
+        }
+
+        auto all_arts = arts.list_artifacts();
+        std::vector<zwirl::ml::ArtifactRecord> matched_arts;
+        if (all_arts) {
+            for (const auto& ar_summary : all_arts.value()) {
+                auto full_res = arts.get_artifact(
+                    ar_summary.name + ":v" + std::to_string(ar_summary.version));
+                const auto& ar = full_res ? full_res.value() : ar_summary;
+                bool match = (ar.name == trace_target ||
+                              (ar.name + ":v" + std::to_string(ar.version)) == trace_target ||
+                              ar.content_hash == trace_target);
+                if (!match && (!file_sha256.empty() || !file_blake3.empty())) {
+                    for (const auto& f : ar.files) {
+                        if ((!file_sha256.empty() && f.sha256 == file_sha256) ||
+                            (!file_blake3.empty() && f.sha256 == file_blake3)) {
+                            match = true;
+                            break;
+                        }
+                    }
+                }
+                if (match) matched_arts.push_back(ar);
+            }
+        }
+        for (const auto& ar : matched_arts) {
+            nlohmann::json mj = {{"artifact", ar.name + ":v" + std::to_string(ar.version)},
+                                 {"kind", ar.kind},
+                                 {"producing_run", ar.run_id},
+                                 {"content_hash", ar.content_hash}};
+            if (show_up && !ar.run_id.empty()) {
+                auto rr = runs.get_run(ar.run_id);
+                if (rr && rr.value().has_value()) {
+                    mj["code_snapshot"] = rr.value()->code_snapshot
+                                              ? rr.value()->code_snapshot->prefixed()
+                                              : "not_recorded";
+                }
+                auto lin = arts.get_lineage(ar.run_id);
+                if (lin) {
+                    nlohmann::json ins = nlohmann::json::array();
+                    for (const auto& e : lin.value()) {
+                        if (e.direction == "input") {
+                            ins.push_back(e.artifact_name + ":v" + std::to_string(e.version));
+                        }
+                    }
+                    mj["inputs"] = ins;
+                }
+            }
+            if (show_down && all_arts) {
+                nlohmann::json downs = nlohmann::json::array();
+                auto all_runs = runs.list_runs("", 500);
+                if (all_runs) {
+                    for (const auto& r : all_runs.value()) {
+                        auto lin = arts.get_lineage(r.run_id);
+                        if (!lin) continue;
+                        for (const auto& e : lin.value()) {
+                            if (e.direction == "input" && e.artifact_name == ar.name &&
+                                e.version == ar.version) {
+                                downs.push_back(r.run_id);
+                            }
+                        }
+                    }
+                }
+                mj["downstream_runs"] = downs;
+            }
+            out["matches"].push_back(std::move(mj));
+        }
+        if (json_output) {
+            std::cout << out.dump(2) << "\n";
+        } else if (out["matches"].empty()) {
+            std::cout << "No lineage recorded for '" << trace_target << "'\n";
+        } else {
+            for (const auto& m : out["matches"]) {
+                std::cout << m.value("artifact", "") << " (" << m.value("kind", "") << ") <- run "
+                          << m.value("producing_run", "") << " code="
+                          << m.value("code_snapshot", "not_recorded") << "\n";
+                if (m.contains("inputs")) {
+                    for (const auto& in : m["inputs"]) {
+                        std::cout << "  <- input " << in.get<std::string>() << "\n";
+                    }
+                }
+                if (m.contains("downstream_runs")) {
+                    for (const auto& dr : m["downstream_runs"]) {
+                        std::cout << "  -> downstream run " << dr.get<std::string>() << "\n";
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (*export_cmd) {
+        auto r_res = runs.get_run(exp_run_id);
+        if (!r_res || !r_res.value().has_value()) {
+            std::cerr << "Error: run not found: " << exp_run_id << "\n";
+            return 1;
+        }
+        const auto& r = *r_res.value();
+        const std::filesystem::path out_p =
+            exp_out.empty() ? (caller_cwd / (r.run_id + ".zwirl.bundle.json"))
+                            : std::filesystem::path(exp_out);
+        nlohmann::json bundle = {
+            {"schema", 1},
+            {"run_id", r.run_id},
+            {"experiment", r.experiment},
+            {"name", r.name},
+            {"command", r.command},
+            {"code_snapshot", r.code_snapshot ? r.code_snapshot->prefixed() : ""},
+            {"params_json", r.params_json},
+            {"env_json", r.env_json},
+            {"hardware_json", r.hardware_json},
+            {"git_json", r.git_json},
+        };
+        const std::string payload = bundle.dump(2);
+        bundle["manifest_sha256"] = zwirl::core::sha256_hex(
+            std::as_bytes(std::span{payload.data(), payload.size()}));
+        std::ofstream bout(out_p, std::ios::trunc);
+        if (!bout.is_open()) {
+            std::cerr << "Error: cannot write bundle to " << out_p.string() << "\n";
+            return 1;
+        }
+        bout << bundle.dump(2) << "\n";
+        std::cout << "Exported bundle: " << out_p.string() << "\n";
+        return 0;
+    }
+
+    if (*import_bundle_cmd) {
+        std::ifstream bin(imp_bundle_path);
+        if (!bin.is_open()) {
+            std::cerr << "Error: cannot open bundle: " << imp_bundle_path << "\n";
+            return 1;
+        }
+        auto j = nlohmann::json::parse(bin, nullptr, false);
+        if (j.is_discarded() || !j.contains("run_id") || !j.contains("manifest_sha256")) {
+            std::cerr << "Error: invalid Zwirl bundle\n";
+            return 1;
+        }
+        const std::string expected_sha = j.value("manifest_sha256", "");
+        j.erase("manifest_sha256");
+        const std::string payload = j.dump(2);
+        const std::string actual_sha = zwirl::core::sha256_hex(
+            std::as_bytes(std::span{payload.data(), payload.size()}));
+        if (actual_sha != expected_sha) {
+            std::cerr << "Error: bundle checksum mismatch\n";
+            return 1;
+        }
+        std::cout << "Verified bundle for run " << j.value("run_id", "") << "\n";
+        return 0;
+    }
+
+    if (*pipeline_cmd) {
+        const std::filesystem::path pf =
+            std::filesystem::path(pipe_file).is_absolute()
+                ? std::filesystem::path(pipe_file)
+                : (caller_cwd / pipe_file);
+        std::ifstream pin(pf);
+        if (!pin.is_open()) {
+            std::cerr << "Error: pipeline file not found: " << pf.string() << "\n";
+            return 1;
+        }
+        auto pj = nlohmann::json::parse(pin, nullptr, false);
+        if (pj.is_discarded() || !pj.contains("stages") || !pj["stages"].is_object()) {
+            std::cerr << "Error: invalid pipeline JSON (expected {\"stages\": {...}})\n";
+            return 1;
+        }
+        const auto lock_path = root / ".zwirl" / "pipeline.lock.json";
+        nlohmann::json lock_j = nlohmann::json::object();
+        {
+            std::ifstream lin(lock_path);
+            if (lin.is_open()) {
+                auto parsed = nlohmann::json::parse(lin, nullptr, false);
+                if (parsed.is_object()) lock_j = parsed;
+            }
+        }
+        for (auto it = pj["stages"].begin(); it != pj["stages"].end(); ++it) {
+            const std::string sname = it.key();
+            const auto& st = it.value();
+            const std::string cmd = st.value("cmd", "");
+            if (cmd.empty()) continue;
+            std::string sig_input = cmd;
+            if (st.contains("deps") && st["deps"].is_array()) {
+                for (const auto& dep : st["deps"]) {
+                    const auto dp = caller_cwd / dep.get<std::string>();
+                    auto h = zwirl::core::sha256_file_hex(dp);
+                    sig_input += "|" + dep.get<std::string>() + "=" + (h ? h.value() : "missing");
+                }
+            }
+            const std::string sig = zwirl::core::sha256_hex(
+                std::as_bytes(std::span{sig_input.data(), sig_input.size()}));
+            if (lock_j.contains(sname) && lock_j[sname] == sig) {
+                std::cout << "Stage '" << sname << "' unchanged (cached)\n";
+                continue;
+            }
+            std::vector<std::string> args;
+            std::istringstream iss(cmd);
+            std::string tok;
+            while (iss >> tok) args.push_back(tok);
+            auto r = zwirl::ml::execute_ml_run(agent, runs, args, "pipeline", sname, caller_cwd);
+            if (!r || r.value().exit_code != 0) {
+                std::cerr << "Error: stage '" << sname << "' failed\n";
+                return 1;
+            }
+            lock_j[sname] = sig;
+        }
+        std::ofstream lout(lock_path, std::ios::trunc);
+        if (lout.is_open()) lout << lock_j.dump(2) << "\n";
         return 0;
     }
 
@@ -1035,6 +1481,14 @@ int main(int argc, char** argv) {
                 std::cerr << "Error: " << pull_res.error().message << "\n";
                 return 1;
             }
+            if (!pull_res.value().had_conflicts) {
+                auto ws_up_res = agent.db().get_workspace(agent.config().active_workspace_id);
+                if (ws_up_res && ws_up_res.value().has_value()) {
+                    auto ws_up = *ws_up_res.value();
+                    ws_up.synced_head = snap_res.value().id;
+                    (void)agent.db().upsert_workspace(ws_up);
+                }
+            }
             std::cout << (pull_res.value().had_conflicts
                               ? "Pulled with conflicts\n"
                               : "Pulled " + snap_res.value().id.prefixed() + "\n");
@@ -1084,6 +1538,36 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (*table_ext_cmd) {
+        zwirl::ml::ResultsTable tbl;
+        if (auto r = tbl.open(root / ".zwirl"); !r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
+        }
+        std::map<std::string, std::string> cells;
+        try {
+            auto j = nlohmann::json::parse(text_cells_json);
+            if (!j.is_object()) {
+                std::cerr << "Error: --cells must be a JSON object\n";
+                return 1;
+            }
+            for (auto it = j.begin(); it != j.end(); ++it) {
+                cells[it.key()] = it.value().is_string() ? it.value().get<std::string>()
+                                                         : it.value().dump();
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "Error: invalid JSON in --cells: " << e.what() << "\n";
+            return 1;
+        }
+        auto r = tbl.add_external_row("ext-" + text_name, text_name, cells);
+        if (!r) {
+            std::cerr << "Error: " << r.error().message << "\n";
+            return 1;
+        }
+        std::cout << "Added external baseline row " << text_name << "\n";
+        return 0;
+    }
+
     if (*report_cmd) {
         if (report_format != "html" && report_format != "csv" && report_format != "md" &&
             report_format != "latex") {
@@ -1091,12 +1575,21 @@ int main(int argc, char** argv) {
                       << "' (expected html|csv|md|latex)\n";
             return 1;
         }
+        std::map<std::string, std::string> computed_map;
+        for (const auto& spec : report_computed) {
+            const auto eq = spec.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
+                std::cerr << "Error: invalid --computed '" << spec << "' (expected name=expr)\n";
+                return 1;
+            }
+            computed_map[spec.substr(0, eq)] = spec.substr(eq + 1);
+        }
         zwirl::ml::ResultsTable tbl;
         if (auto r = tbl.open(root / ".zwirl"); !r) {
             std::cerr << "Error: " << r.error().message << "\n";
             return 1;
         }
-        auto view_res = tbl.build_table(runs, report_query, report_sort, false);
+        auto view_res = tbl.build_table(runs, report_query, report_sort, false, computed_map);
         if (!view_res) {
             std::cerr << "Error: " << view_res.error().message << "\n";
             return 1;
@@ -1117,6 +1610,16 @@ int main(int argc, char** argv) {
             rendered = zwirl::ml::ResultsTable::export_csv(view_res.value());
         } else if (report_format == "md") {
             rendered = zwirl::ml::ResultsTable::export_markdown(view_res.value());
+            if (!seed_stats.empty()) {
+                rendered += "\n### Seed Statistics\n\n| Group | Metric | N | Mean | StdDev | 95% CI |\n"
+                            "| --- | --- | --- | --- | --- | --- |\n";
+                for (const auto& s : seed_stats) {
+                    rendered += "| " + s.group_value + " | " + s.metric_column + " | " +
+                                std::to_string(s.count) + " | " + std::to_string(s.mean) + " | " +
+                                std::to_string(s.stddev) + " | [" + std::to_string(s.ci95_low) +
+                                ", " + std::to_string(s.ci95_high) + "] |\n";
+                }
+            }
         } else if (report_format == "latex") {
             rendered = zwirl::ml::ResultsTable::export_latex(view_res.value());
         } else {
@@ -1134,6 +1637,12 @@ int main(int argc, char** argv) {
     }
 
     if (*submit_cmd) {
+        if (!sub_shell && sub_cmd_args.size() == 1 &&
+            sub_cmd_args[0].find(' ') != std::string::npos) {
+            std::cerr << "Error: quoted command string '" << sub_cmd_args[0]
+                      << "' passed without --shell; pass arguments after `--` (e.g. `zwirl submit -- python train.py`) or pass `--shell`\n";
+            return 1;
+        }
         zwirl::ml::JobQueue jq;
         if (auto r = jq.open(root / ".zwirl"); !r) {
             std::cerr << "Error: " << r.error().message << "\n";
@@ -1251,6 +1760,51 @@ int main(int argc, char** argv) {
             std::cerr << "Error: unknown alert sink '" << al_sink << "'\n";
             return 1;
         }
+        if (al_sink == "webhook" || al_sink == "slack" || al_sink == "discord" ||
+            al_sink == "teams") {
+            const bool is_env_ref =
+                (!al_target.empty() && al_target.front() == '$') ||
+                (al_target.rfind("env:", 0) == 0);
+            if (!is_env_ref) {
+                const bool has_http = (al_target.rfind("http://", 0) == 0 ||
+                                       al_target.rfind("https://", 0) == 0);
+                std::string host_part;
+                if (has_http) {
+                    const std::size_t off = (al_target.rfind("https://", 0) == 0) ? 8 : 7;
+                    std::string rest = al_target.substr(off);
+                    auto sl = rest.find('/');
+                    if (sl != std::string::npos) rest = rest.substr(0, sl);
+                    auto col = rest.rfind(':');
+                    if (col != std::string::npos) {
+                        const std::string pstr = rest.substr(col + 1);
+                        if (pstr.empty() || !std::all_of(pstr.begin(), pstr.end(), ::isdigit)) {
+                            std::cerr << "Error: invalid port in webhook URL: " << al_target << "\n";
+                            return 1;
+                        }
+                        rest = rest.substr(0, col);
+                    }
+                    host_part = rest;
+                }
+                if (!has_http || host_part.empty()) {
+                    std::cerr << "Error: invalid webhook target URL '" << al_target
+                              << "' (expected http(s)://host[:port]/path, $ENV_VAR, or env:ENV_VAR)\n";
+                    return 1;
+                }
+                if (al_target.find('?') != std::string::npos ||
+                    al_sink == "slack" || al_sink == "discord" || al_sink == "teams") {
+                    std::cerr << "Warning: webhook URL may contain a secret token; prefer $ENV_VAR or env:ENV_VAR.\n";
+                }
+            }
+        } else if (al_sink == "smtp") {
+            const bool is_env_ref =
+                (!al_target.empty() && al_target.front() == '$') ||
+                (al_target.rfind("env:", 0) == 0);
+            if (!is_env_ref && al_target.rfind("smtp://", 0) != 0) {
+                std::cerr << "Error: invalid SMTP target '" << al_target
+                          << "' (expected smtp://host[:port][?from=...&to=...], $ENV_VAR, or env:ENV_VAR)\n";
+                return 1;
+            }
+        }
         zwirl::ml::AlertManager alerts;
         if (auto r = alerts.open(root / ".zwirl"); !r) return 1;
         zwirl::ml::AlertRule rule;
@@ -1340,6 +1894,12 @@ int main(int argc, char** argv) {
                               << " (" << f.rel_path << ")\n";
                     return 1;
                 }
+                auto actual_sha = zwirl::core::sha256_file_hex(blob);
+                if (!actual_sha.ok() || actual_sha.value() != f.sha256) {
+                    std::cerr << "Error: model blob hash mismatch for " << r.value().artifact_ref
+                              << " (" << f.rel_path << ")\n";
+                    return 1;
+                }
             }
         }
         std::cout << r.value().model_name << ":v" << r.value().version
@@ -1363,7 +1923,133 @@ int main(int argc, char** argv) {
         return v.value() ? 0 : 1;
     }
 
+    if (*conflicts_cmd) {
+        auto confs = agent.db().list_conflicts("open");
+        if (!confs) {
+            std::cerr << "Error: " << confs.error().message << "\n";
+            return 1;
+        }
+        auto files = agent.db().list_files(agent.config().active_workspace_id);
+        std::map<std::string, std::string> id_to_path;
+        if (files) {
+            for (const auto& f : files.value()) {
+                id_to_path[f.file_id.to_string()] = f.path;
+            }
+        }
+        if (confs.value().empty()) {
+            std::cout << "No open conflicts.\n";
+            return 0;
+        }
+        for (const auto& c : confs.value()) {
+            const auto it = id_to_path.find(c.file_id.to_string());
+            const std::string p = (it != id_to_path.end()) ? it->second : c.file_id.to_string();
+            std::cout << c.id.to_string() << " [" << c.status << "] " << p << "\n";
+        }
+        return 0;
+    }
+
+    if (*resolve_cmd) {
+        auto confs = agent.db().list_conflicts("open");
+        if (!confs) {
+            std::cerr << "Error: " << confs.error().message << "\n";
+            return 1;
+        }
+        auto files = agent.db().list_files(agent.config().active_workspace_id);
+        std::map<std::string, std::string> id_to_path;
+        if (files) {
+            for (const auto& f : files.value()) {
+                id_to_path[f.file_id.to_string()] = f.path;
+            }
+        }
+        std::size_t resolved_count = 0;
+        for (const auto& c : confs.value()) {
+            const auto it = id_to_path.find(c.file_id.to_string());
+            const std::string p = (it != id_to_path.end()) ? it->second : "";
+            if (c.id.to_string() == res_target || (!p.empty() && p == res_target)) {
+                if ((res_ours || res_theirs) && !p.empty()) {
+                    const auto& chosen = res_ours ? c.ours : c.theirs;
+                    const auto dest = root / p;
+                    if (chosen) {
+                        auto bytes = agent.objects().get_bytes(*chosen);
+                        if (!bytes) {
+                            std::cerr << "Error: " << bytes.error().message << "\n";
+                            return 1;
+                        }
+                        std::ofstream out(dest, std::ios::binary | std::ios::trunc);
+                        out.write(reinterpret_cast<const char*>(bytes.value().data()),
+                                  static_cast<std::streamsize>(bytes.value().size()));
+                    } else {
+                        std::error_code ec;
+                        std::filesystem::remove(dest, ec);
+                    }
+                    std::error_code ec;
+                    std::filesystem::remove(dest.string() + ".ours", ec);
+                    std::filesystem::remove(dest.string() + ".theirs", ec);
+                }
+                (void)agent.db().update_conflict_status(c.id, "resolved");
+                ++resolved_count;
+            }
+        }
+        if (resolved_count == 0) {
+            std::cerr << "Error: no matching open conflict for '" << res_target << "'\n";
+            return 1;
+        }
+        auto rem = agent.db().list_conflicts("open");
+        if (rem && rem.value().empty()) {
+            (void)agent.create_checkpoint();
+            const auto ms_path = root / ".zwirl" / "merge_state.json";
+            if (std::filesystem::exists(ms_path)) {
+                std::ifstream min(ms_path);
+                auto mj = nlohmann::json::parse(min, nullptr, false);
+                if (mj.is_object()) {
+                    const std::string rh = mj.value("remote_head", "");
+                    auto rhash = zwirl::core::Blake3Hash::parse(rh);
+                    auto ws_rec = agent.db().get_workspace(agent.config().active_workspace_id);
+                    if (rhash && ws_rec && ws_rec.value().has_value()) {
+                        auto ws = *ws_rec.value();
+                        ws.synced_head = rhash.value();
+                        (void)agent.db().upsert_workspace(ws);
+                    }
+                }
+                std::error_code ec;
+                std::filesystem::remove(ms_path, ec);
+            }
+            std::cout << "Resolved " << resolved_count << " conflict(s); workspace ready to share.\n";
+        } else {
+            std::cout << "Resolved " << resolved_count << " conflict(s); "
+                      << (rem ? rem.value().size() : 0) << " remaining.\n";
+        }
+        return 0;
+    }
+
+    if (*merge_abort_cmd) {
+        auto confs = agent.db().list_conflicts("open");
+        if (confs) {
+            for (const auto& c : confs.value()) {
+                (void)agent.db().update_conflict_status(c.id, "aborted");
+            }
+        }
+        const auto ms_path = root / ".zwirl" / "merge_state.json";
+        if (std::filesystem::exists(ms_path)) {
+            std::ifstream min(ms_path);
+            auto mj = nlohmann::json::parse(min, nullptr, false);
+            if (mj.is_object()) {
+                const std::string pre = mj.value("pre_merge_head", "");
+                auto phash = zwirl::core::Blake3Hash::parse(pre);
+                if (phash) {
+                    (void)agent.restore(phash.value());
+                }
+            }
+            std::error_code ec;
+            std::filesystem::remove(ms_path, ec);
+        }
+        std::cout << "Aborted merge and restored pre-merge state.\n";
+        return 0;
+    }
+
     if (*gc_cmd) {
+        zwirl::core::RepoLock excl_lock(root / ".zwirl" / "repo.lock",
+                                         zwirl::core::RepoLock::Mode::Exclusive);
         auto live_res = agent.db().list_all_snapshots();
         if (!live_res) {
             std::cerr << "Error: " << live_res.error().message << "\n";
@@ -1371,17 +2057,73 @@ int main(int argc, char** argv) {
         }
         std::set<std::string> keep;
         for (const auto& s : live_res.value()) {
+            keep.insert(s.id.hex());
             keep.insert(s.tree.hex());
+            if (s.state_meta.has_value()) {
+                keep.insert(s.state_meta->hex());
+            }
             auto tb = agent.objects().get_bytes(s.tree);
-            if (tb) {
-                auto tree = zwirl::core::TreeObject::deserialize(tb.value());
-                if (tree) {
-                    for (const auto& e : tree.value().entries) {
-                        keep.insert(e.hash.hex());
+            if (!tb) {
+                std::cerr << "Error: aborting gc; missing or unreadable tree object "
+                          << s.tree.prefixed() << ": " << tb.error().message << "\n";
+                return 1;
+            }
+            auto tree = zwirl::core::TreeObject::deserialize(tb.value());
+            if (!tree) {
+                std::cerr << "Error: aborting gc; corrupt tree object " << s.tree.prefixed()
+                          << ": " << tree.error().message << "\n";
+                return 1;
+            }
+            for (const auto& e : tree.value().entries) {
+                keep.insert(e.hash.hex());
+                if (e.size > zwirl::store::ChunkConfig{}.large_file_threshold) {
+                    auto mb = agent.objects().get_bytes(e.hash);
+                    if (mb) {
+                        std::vector<zwirl::core::Blake3Hash> chunks;
+                        if (zwirl::store::FastCdcChunker::collect_manifest_chunks(mb.value(), chunks)) {
+                            for (const auto& ch : chunks) keep.insert(ch.hex());
+                        }
                     }
                 }
             }
         }
+        // Keep objects referenced by all workspace journal events (including pending sync events)
+        if (auto ws_list = agent.db().list_workspaces(); ws_list) {
+            for (const auto& ws : ws_list.value()) {
+                if (ws.local_head.has_value()) keep.insert(ws.local_head->hex());
+                if (ws.synced_head.has_value()) keep.insert(ws.synced_head->hex());
+                if (auto evs = agent.db().list_events(ws.id, 0); evs) {
+                    for (const auto& ev : evs.value()) {
+                        for (const auto& oh : ev.objects) {
+                            keep.insert(oh.hex());
+                        }
+                    }
+                }
+            }
+        }
+        // Keep objects referenced by conflicts
+        if (auto confs = agent.db().list_conflicts("open"); confs) {
+            for (const auto& c : confs.value()) {
+                if (c.base) keep.insert(c.base->hex());
+                if (c.ours) keep.insert(c.ours->hex());
+                if (c.theirs) keep.insert(c.theirs->hex());
+            }
+        }
+        // Keep objects referenced by ML runs (code_snapshot, final_seal, stdout/stderr logs) and checkpoints
+        if (auto run_list = runs.list_runs("", 100000); run_list) {
+            for (const auto& r : run_list.value()) {
+                if (r.code_snapshot) keep.insert(r.code_snapshot->hex());
+                if (r.final_seal) keep.insert(r.final_seal->hex());
+                if (r.stdout_hash) keep.insert(r.stdout_hash->hex());
+                if (r.stderr_hash) keep.insert(r.stderr_hash->hex());
+                if (auto ckpts = runs.list_checkpoints(r.run_id); ckpts) {
+                    for (const auto& cp : ckpts.value()) {
+                        keep.insert(cp.hash.hex());
+                    }
+                }
+            }
+        }
+        std::size_t candidates = 0;
         std::size_t removed = 0;
         std::error_code ec;
         for (const auto& entry :
@@ -1392,11 +2134,18 @@ int main(int argc, char** argv) {
             if (shard.size() == 2 && rest.size() == 62) {
                 const std::string hex = shard + rest;
                 if (keep.find(hex) == keep.end()) {
-                    if (std::filesystem::remove(entry.path(), ec)) ++removed;
+                    ++candidates;
+                    if (!gc_dry_run && std::filesystem::remove(entry.path(), ec)) {
+                        ++removed;
+                    }
                 }
             }
         }
-        std::cout << "Garbage collected " << removed << " unreferenced objects\n";
+        if (gc_dry_run) {
+            std::cout << "Dry-run: " << candidates << " unreferenced objects would be removed\n";
+        } else {
+            std::cout << "Garbage collected " << removed << " unreferenced objects\n";
+        }
         return 0;
     }
 

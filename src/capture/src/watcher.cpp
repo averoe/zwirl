@@ -10,18 +10,20 @@
 #include <mutex>
 #include <thread>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
+
 namespace zwirl::capture {
-
-namespace {
-
-std::int64_t to_epoch_ns(std::filesystem::file_time_type ft) {
-    // Convert file_time_type to system_clock nanoseconds
-    const auto sys_tp = std::chrono::time_point_cast<std::chrono::nanoseconds>(
-        ft - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
-    return sys_tp.time_since_epoch().count();
-}
-
-}  // namespace
 
 core::Result<std::vector<ScannedFile>> scan_directory(
     const std::filesystem::path& root, const IgnoreRules& ignore) {
@@ -33,64 +35,146 @@ core::Result<std::vector<ScannedFile>> scan_directory(
     }
 
     std::vector<ScannedFile> files;
-    std::filesystem::recursive_directory_iterator it(
-        canon_root,
-        std::filesystem::directory_options::skip_permission_denied,
-        ec);
-    if (ec) {
-        return core::make_error(core::ErrorCode::IoError,
-                                "Failed to scan directory: " + ec.message());
-    }
-
-    for (auto end = std::filesystem::recursive_directory_iterator{}; it != end; it.increment(ec)) {
-        if (ec) {
-            ec.clear();
-            continue;
-        }
-
-        const auto& entry = *it;
-        const std::string rel = normalize_relative_path(canon_root, entry.path());
-        if (rel.empty()) {
-            continue;
-        }
-
-        const bool is_dir = entry.is_directory(ec);
-        if (ignore.is_ignored(rel, is_dir)) {
-            if (is_dir) {
-                it.disable_recursion_pending();
+    files.reserve(1024);
+#ifdef _WIN32
+    auto wide_to_utf8 = [](const wchar_t* ws) -> std::string {
+        if (!ws || !*ws) return {};
+        std::string ascii;
+        bool is_ascii = true;
+        for (const wchar_t* p = ws; *p != L'\0'; ++p) {
+            if (*p >= 0x80) {
+                is_ascii = false;
+                break;
             }
+            ascii.push_back(static_cast<char>(*p));
+        }
+        if (is_ascii) return ascii;
+        const int n = ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+        if (n <= 1) return {};
+        std::string out(static_cast<std::size_t>(n - 1), '\0');
+        ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), n, nullptr, nullptr);
+        return out;
+    };
+
+    struct DirFrame {
+        std::wstring abs_dir;
+        std::string rel_prefix;
+    };
+    std::vector<DirFrame> stack;
+    stack.push_back({canon_root.wstring(), ""});
+
+    while (!stack.empty()) {
+        DirFrame frame = std::move(stack.back());
+        stack.pop_back();
+
+        std::wstring pattern = frame.abs_dir;
+        if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/') {
+            pattern.push_back(L'\\');
+        }
+        pattern.push_back(L'*');
+
+        WIN32_FIND_DATAW ffd{};
+        HANDLE hFind = ::FindFirstFileExW(
+            pattern.c_str(), FindExInfoBasic, &ffd, FindExSearchNameMatch, nullptr,
+            FIND_FIRST_EX_LARGE_FETCH);
+        if (hFind == INVALID_HANDLE_VALUE) {
             continue;
         }
-
-        if (is_dir) {
-            continue;
-        }
-
-        const bool is_symlink = entry.is_symlink(ec);
-        if (is_symlink) {
-            // Never follow symlinks outside the project root
-            const auto target = std::filesystem::weakly_canonical(entry.path(), ec);
-            if (ec || normalize_relative_path(canon_root, target).empty()) {
+        do {
+            if (ffd.cFileName[0] == L'.' &&
+                (ffd.cFileName[1] == L'\0' ||
+                 (ffd.cFileName[1] == L'.' && ffd.cFileName[2] == L'\0'))) {
                 continue;
             }
-        }
+            const std::string name_utf8 = wide_to_utf8(ffd.cFileName);
+            if (name_utf8.empty()) continue;
+            const std::string rel =
+                frame.rel_prefix.empty() ? name_utf8 : (frame.rel_prefix + "/" + name_utf8);
+            const bool is_dir = (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (ignore.is_ignored(rel, is_dir)) {
+                continue;
+            }
+            const bool is_reparse = (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            if (is_dir) {
+                if (!is_reparse) {
+                    std::wstring child = frame.abs_dir;
+                    if (!child.empty() && child.back() != L'\\' && child.back() != L'/') {
+                        child.push_back(L'\\');
+                    }
+                    child += ffd.cFileName;
+                    stack.push_back({std::move(child), rel});
+                }
+                continue;
+            }
+            const std::uint64_t fsize =
+                (static_cast<std::uint64_t>(ffd.nFileSizeHigh) << 32) |
+                static_cast<std::uint64_t>(ffd.nFileSizeLow);
+            const std::uint64_t ft_ticks =
+                (static_cast<std::uint64_t>(ffd.ftLastWriteTime.dwHighDateTime) << 32) |
+                static_cast<std::uint64_t>(ffd.ftLastWriteTime.dwLowDateTime);
+            const std::int64_t mtime_ns = static_cast<std::int64_t>(ft_ticks) * 100LL;
 
-        if (!entry.is_regular_file(ec) && !is_symlink) {
-            continue;
-        }
-
-        ScannedFile sf;
-        sf.rel_path = rel;
-        sf.is_symlink = is_symlink;
-        sf.size = is_symlink ? 0 : entry.file_size(ec);
-        const auto mtime = entry.last_write_time(ec);
-        sf.mtime_ns = ec ? 0 : to_epoch_ns(mtime);
-        const auto perms = entry.status(ec).permissions();
-        sf.mode = (perms & std::filesystem::perms::owner_exec) != std::filesystem::perms::none
-                      ? 0755u
-                      : 0644u;
-        files.push_back(std::move(sf));
+            ScannedFile sf;
+            sf.rel_path = rel;
+            sf.is_symlink = is_reparse;
+            sf.size = is_reparse ? 0 : fsize;
+            sf.mtime_ns = mtime_ns;
+            sf.mode = 0644u;
+            files.push_back(std::move(sf));
+        } while (::FindNextFileW(hFind, &ffd));
+        ::FindClose(hFind);
     }
+#else
+    struct DirFrame {
+        std::string abs_dir;
+        std::string rel_prefix;
+    };
+    std::vector<DirFrame> stack;
+    stack.push_back({canon_root.string(), ""});
+
+    while (!stack.empty()) {
+        DirFrame frame = std::move(stack.back());
+        stack.pop_back();
+
+        DIR* dir = ::opendir(frame.abs_dir.c_str());
+        if (!dir) continue;
+        struct dirent* ent = nullptr;
+        while ((ent = ::readdir(dir)) != nullptr) {
+            const char* cname = ent->d_name;
+            if (cname[0] == '.' &&
+                (cname[1] == '\0' || (cname[1] == '.' && cname[2] == '\0'))) {
+                continue;
+            }
+            const std::string rel =
+                frame.rel_prefix.empty() ? std::string(cname) : (frame.rel_prefix + "/" + cname);
+            const std::string abs_child = frame.abs_dir + "/" + cname;
+            struct stat st{};
+            if (::lstat(abs_child.c_str(), &st) != 0) continue;
+
+            const bool is_dir = S_ISDIR(st.st_mode);
+            if (ignore.is_ignored(rel, is_dir)) {
+                continue;
+            }
+            if (is_dir) {
+                stack.push_back({abs_child, rel});
+                continue;
+            }
+            const bool is_symlink = S_ISLNK(st.st_mode);
+            if (!S_ISREG(st.st_mode) && !is_symlink) {
+                continue;
+            }
+            ScannedFile sf;
+            sf.rel_path = rel;
+            sf.is_symlink = is_symlink;
+            sf.size = is_symlink ? 0 : static_cast<std::uint64_t>(st.st_size);
+            sf.mtime_ns = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+                          static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+            sf.mode = (st.st_mode & S_IXUSR) != 0 ? 0755u : 0644u;
+            files.push_back(std::move(sf));
+        }
+        ::closedir(dir);
+    }
+#endif
 
     return files;
 }

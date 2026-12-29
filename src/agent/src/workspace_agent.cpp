@@ -1,6 +1,8 @@
 #include "zwirl/agent/workspace_agent.hpp"
 
+#include "zwirl/core/repo_lock.hpp"
 #include "zwirl/core/snapshot.hpp"
+#include "zwirl/store/chunker.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -14,6 +16,18 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
 
 namespace zwirl::agent {
 
@@ -225,13 +239,39 @@ struct WorkspaceAgent::Impl {
 
             // Modified or Created
             std::error_code ec;
-            if (!std::filesystem::exists(full_path, ec) ||
-                std::filesystem::is_directory(full_path, ec)) {
+            const auto sym_st = std::filesystem::symlink_status(full_path, ec);
+            const bool is_symlink = (!ec && sym_st.type() == std::filesystem::file_type::symlink);
+            if (!is_symlink && (!std::filesystem::exists(full_path, ec) ||
+                                std::filesystem::is_directory(full_path, ec))) {
                 continue;
             }
 
             // Store object durably BEFORE committing journal row
-            auto hash_res = objects.put_file(full_path);
+            core::Result<core::Blake3Hash> hash_res =
+                core::make_error(core::ErrorCode::IoError, "Unset");
+            std::uint64_t fsize = 0;
+            std::uint32_t fmode = 0644;
+            if (is_symlink) {
+                const auto target = std::filesystem::read_symlink(full_path, ec);
+                if (ec) {
+                    spdlog::warn("Failed to read symlink {}: {}", ev.rel_path, ec.message());
+                    continue;
+                }
+                const std::string target_str = target.generic_string();
+                hash_res = objects.put_bytes(
+                    std::as_bytes(std::span{target_str.data(), target_str.size()}));
+                fsize = target_str.size();
+                fmode = 0120777u;
+            } else {
+                hash_res = objects.put_file(full_path);
+                fsize = std::filesystem::file_size(full_path, ec);
+#ifndef _WIN32
+                struct stat mst{};
+                if (::lstat(full_path.c_str(), &mst) == 0 && (mst.st_mode & 0111) != 0) {
+                    fmode = 0755;
+                }
+#endif
+            }
             if (!hash_res) {
                 spdlog::warn("Failed to store object for {}: {}", ev.rel_path,
                              hash_res.error().message);
@@ -239,16 +279,30 @@ struct WorkspaceAgent::Impl {
             }
             const auto new_hash = hash_res.value();
 
-            if (existing.has_value() && existing->hash == new_hash) {
-                continue;  // Unchanged content
+            if (existing.has_value() && existing->hash == new_hash && existing->mode == fmode) {
+                continue;  // Unchanged content and mode
             }
 
-            const std::uint64_t fsize = std::filesystem::file_size(full_path, ec);
-            const auto ftime = std::filesystem::last_write_time(full_path, ec);
-            const auto sys_tp = std::chrono::time_point_cast<std::chrono::nanoseconds>(
-                ftime - std::filesystem::file_time_type::clock::now() +
-                std::chrono::system_clock::now());
-            const std::int64_t mtime_ns = ec ? 0 : sys_tp.time_since_epoch().count();
+            std::int64_t mtime_ns = 0;
+#ifdef _WIN32
+            {
+                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                if (::GetFileAttributesExW(full_path.c_str(), GetFileExInfoStandard, &fad)) {
+                    const std::uint64_t ft_ticks =
+                        (static_cast<std::uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                        static_cast<std::uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+                    mtime_ns = static_cast<std::int64_t>(ft_ticks) * 100LL;
+                }
+            }
+#else
+            {
+                struct stat st{};
+                if (::lstat(full_path.c_str(), &st) == 0) {
+                    mtime_ns = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+                               static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+                }
+            }
+#endif
 
             core::UuidV7 file_id;
             core::EventType event_type = core::EventType::FileModified;
@@ -299,7 +353,7 @@ struct WorkspaceAgent::Impl {
             entry.hash = new_hash;
             entry.size = fsize;
             entry.mtime_ns = mtime_ns;
-            entry.mode = 0644;
+            entry.mode = fmode;
 
             core::JournalEvent je;
             je.event_id = core::UuidV7::generate();
@@ -468,17 +522,15 @@ core::Result<void> WorkspaceAgent::open() {
 }
 
 core::Result<std::size_t> WorkspaceAgent::scan_and_commit() {
+    core::RepoLock shared_lock(impl_->zwirl_dir / "repo.lock", core::RepoLock::Mode::Shared);
     impl_->load_ignore_rules();
     auto scan_res = capture::scan_directory(impl_->project_root, impl_->ignore);
     if (!scan_res) return scan_res.error();
 
-    auto db_files_res = impl_->db.list_files(impl_->config.active_workspace_id);
-    if (!db_files_res) return db_files_res.error();
+    auto db_stats_res = impl_->db.list_file_stats(impl_->config.active_workspace_id);
+    if (!db_stats_res) return db_stats_res.error();
 
-    std::unordered_map<std::string, core::FileEntry> db_map;
-    for (auto& f : db_files_res.value()) {
-        db_map.emplace(f.path, std::move(f));
-    }
+    auto& db_map = db_stats_res.value();
 
     std::vector<capture::DebouncedEvent> events;
     for (const auto& sf : scan_res.value()) {
@@ -487,7 +539,7 @@ core::Result<std::size_t> WorkspaceAgent::scan_and_commit() {
             events.push_back(capture::DebouncedEvent{sf.rel_path, capture::RawEventKind::Modified});
         } else {
             // Startup scan by size and modified time, then hash in commit_event_batch if changed
-            if (it->second.size != sf.size || it->second.mtime_ns != sf.mtime_ns) {
+            if (it->second.first != sf.size || it->second.second != sf.mtime_ns) {
                 events.push_back(
                     capture::DebouncedEvent{sf.rel_path, capture::RawEventKind::Modified});
             }
@@ -498,6 +550,10 @@ core::Result<std::size_t> WorkspaceAgent::scan_and_commit() {
     // Remaining entries in db_map were deleted while agent was stopped
     for (const auto& [path, _] : db_map) {
         events.push_back(capture::DebouncedEvent{path, capture::RawEventKind::Deleted});
+    }
+
+    if (events.empty()) {
+        return std::size_t{0};
     }
 
     return impl_->commit_event_batch(std::move(events));
@@ -598,22 +654,27 @@ core::Result<void> write_tree_to_disk(const std::filesystem::path& project_root,
 
     struct PendingWrite {
         std::filesystem::path full;
-        std::vector<std::byte> bytes;
+        core::Blake3Hash hash;
         bool executable{false};
+        bool is_symlink{false};
     };
     std::vector<PendingWrite> pending_writes;
     for (const auto& te : target_entries) {
         const auto full = project_root / std::filesystem::path(te.path);
         auto it = current_map.find(te.path);
-        if (it != current_map.end() && it->second == te.hash && std::filesystem::exists(full, ec)) {
+        if (it != current_map.end() && it->second == te.hash &&
+            (std::filesystem::exists(full, ec) || std::filesystem::is_symlink(full, ec))) {
             continue;
         }
-        auto bytes_res = objects.get_bytes(te.hash);
-        if (!bytes_res) return bytes_res.error();
+        if (!objects.exists(te.hash)) {
+            return core::make_error(core::ErrorCode::NotFound,
+                                    "Missing object for " + te.path + ": " + te.hash.prefixed());
+        }
         PendingWrite pw;
         pw.full = full;
-        pw.bytes = std::move(bytes_res.value());
-        pw.executable = (te.mode & 0111u) != 0;
+        pw.hash = te.hash;
+        pw.is_symlink = (te.mode & 0170000u) == 0120000u;
+        pw.executable = !pw.is_symlink && ((te.mode & 0111u) != 0);
         pending_writes.push_back(std::move(pw));
     }
 
@@ -625,30 +686,30 @@ core::Result<void> write_tree_to_disk(const std::filesystem::path& project_root,
         }
     }
 
-    // 2. Write only differing or missing files and restore executable mode (R1)
+    // 2. Write only differing or missing files (streaming chunked manifests) and restore mode/symlink (R1, R2)
     for (const auto& pw : pending_writes) {
-        if (pw.full.has_parent_path()) {
+        if (pw.is_symlink) {
+            auto target_res = objects.get_bytes(pw.hash);
+            if (!target_res) return target_res.error();
+            const std::string target_str(
+                reinterpret_cast<const char*>(target_res.value().data()),
+                target_res.value().size());
             std::filesystem::create_directories(pw.full.parent_path(), ec);
+            std::filesystem::remove(pw.full, ec);
+            const std::filesystem::path target_p(target_str);
+            std::filesystem::create_symlink(target_p, pw.full, ec);
+            if (ec) {
+                std::filesystem::create_directory_symlink(target_p, pw.full, ec);
+            }
             if (ec) {
                 return core::make_error(core::ErrorCode::IoError,
-                                        "Failed to create parent dir: " + ec.message());
+                                        "Failed to restore symlink " + pw.full.string() + ": " +
+                                            ec.message());
             }
+            continue;
         }
-
-        std::ofstream out(pw.full, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            return core::make_error(core::ErrorCode::IoError,
-                                    "Failed to write file: " + pw.full.string());
-        }
-        if (!pw.bytes.empty()) {
-            out.write(reinterpret_cast<const char*>(pw.bytes.data()),
-                      static_cast<std::streamsize>(pw.bytes.size()));
-        }
-        out.flush();
-        if (!out) {
-            return core::make_error(core::ErrorCode::IoError,
-                                    "Failed to flush file: " + pw.full.string());
-        }
+        auto ex_res = store::FastCdcChunker::extract_to_file(objects, pw.hash, pw.full);
+        if (!ex_res) return ex_res.error();
         if (pw.executable) {
             std::filesystem::permissions(
                 pw.full,
@@ -664,6 +725,7 @@ core::Result<void> write_tree_to_disk(const std::filesystem::path& project_root,
 }  // namespace
 
 core::Result<core::SnapshotRecord> WorkspaceAgent::create_checkpoint() {
+    core::RepoLock shared_lock(impl_->zwirl_dir / "repo.lock", core::RepoLock::Mode::Shared);
     auto scan_res = scan_and_commit();
     if (!scan_res) return scan_res.error();
 
@@ -672,6 +734,14 @@ core::Result<core::SnapshotRecord> WorkspaceAgent::create_checkpoint() {
         return core::make_error(core::ErrorCode::NotFound, "Active workspace not found");
     }
     auto ws = *ws_res.value();
+
+    // Fast path: if zero files changed during scan and local_head exists, reuse it immediately.
+    if (scan_res.value() == 0 && ws.local_head.has_value()) {
+        auto head_snap = impl_->db.get_snapshot(*ws.local_head);
+        if (head_snap && head_snap.value().has_value()) {
+            return *head_snap.value();
+        }
+    }
 
     auto files_res = impl_->db.list_files(ws.id);
     if (!files_res) return files_res.error();
@@ -750,6 +820,14 @@ core::Result<core::SnapshotRecord> WorkspaceAgent::save(
         return core::make_error(core::ErrorCode::NotFound, "Active workspace not found");
     }
     auto ws = *ws_res.value();
+
+    // Fast path: if zero files changed during scan and local_head exists, reuse it immediately.
+    if (scan_res.value() == 0 && ws.local_head.has_value()) {
+        auto head_snap = impl_->db.get_snapshot(*ws.local_head);
+        if (head_snap && head_snap.value().has_value()) {
+            return *head_snap.value();
+        }
+    }
 
     auto files_res = impl_->db.list_files(ws.id);
     if (!files_res) return files_res.error();

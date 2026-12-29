@@ -46,6 +46,11 @@ struct ReconstructReport {
     bool env_matched{false};
     bool data_matched{false};
     bool checkpoint_valid{false};
+    std::string code_status{"not_checked"};
+    std::string env_status{"not_checked"};
+    std::string data_status{"not_checked"};
+    std::string checkpoint_status{"not_checked"};
+    std::string hardware_status{"not_checked"};
     std::string selected_checkpoint;
     std::vector<std::string> differences;
     std::string next_command;
